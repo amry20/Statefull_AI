@@ -1,0 +1,373 @@
+import { createHash } from "node:crypto";
+
+const STOPWORDS = new Set([
+  // English
+  "a", "an", "and", "are", "as", "at", "be", "but", "by", "can", "could",
+  "did", "do", "does", "for", "from", "had", "has", "have", "he", "her",
+  "here", "his", "how", "i", "if", "in", "into", "is", "it", "its", "just",
+  "me", "my", "no", "not", "now", "of", "on", "or", "our", "out", "please",
+  "she", "so", "some", "that", "the", "their", "them", "then", "there",
+  "these", "they", "this", "to", "up", "us", "was", "we", "were", "what",
+  "when", "where", "which", "who", "will", "with", "would", "you", "your",
+  // Indonesian
+  "ada", "adalah", "agar", "akan", "aku", "atau", "bagaimana", "bisa", "buat",
+  "dan", "dari", "dengan", "di", "dia", "gimana", "ini", "itu", "jadi", "jika",
+  "juga", "kalau", "kami", "kamu", "karena", "ke", "kita", "lagi", "lalu",
+  "masih", "mau", "nya", "oleh", "pada", "saat", "saja", "sama", "saya",
+  "sebagai", "sudah", "tapi", "tentang", "tetapi", "tidak", "tolong", "untuk",
+  "yang",
+]);
+
+export function estimateTokens(text: string): number {
+  if (!text) return 0;
+  return Math.max(1, Math.ceil(text.length / 3.8));
+}
+
+export function sha256Hex(input: string): string {
+  return createHash("sha256").update(input).digest("hex");
+}
+
+export function truncateChars(text: string, maxChars: number): string {
+  const clean = text.trim();
+  if (clean.length <= maxChars) return clean;
+  if (maxChars <= 16) return clean.slice(0, maxChars);
+  return `${clean.slice(0, maxChars - 14).trimEnd()} [...truncated]`;
+}
+
+export function truncateHeadTail(
+  text: string,
+  maxChars: number,
+  headRatio = 0.35,
+): string {
+  const clean = text.trim();
+  if (clean.length <= maxChars) return clean;
+  if (maxChars <= 64) return truncateChars(clean, maxChars);
+  const marker = "\n... [middle truncated] ...\n";
+  const budget = maxChars - marker.length;
+  const headChars = Math.max(24, Math.floor(budget * headRatio));
+  const tailChars = Math.max(24, budget - headChars);
+  return `${clean.slice(0, headChars).trimEnd()}${marker}${clean.slice(clean.length - tailChars).trimStart()}`;
+}
+
+function splitIdentifierParts(token: string): string[] {
+  const parts: string[] = [];
+  const pieces = token
+    .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+    .split(/[/_.\-:]+/);
+  for (const p of pieces) {
+    const clean = p.trim();
+    if (clean.length >= 2) parts.push(clean);
+  }
+  return parts;
+}
+
+export function extractKeywordsForSearch(text: string, maxTerms = 12): string {
+  const cleaned = text
+    .replace(/```[\s\S]*?```/g, " ")
+    .replace(/[^\p{L}\p{N}_./-]+/gu, " ")
+    .trim();
+
+  if (!cleaned) return "";
+
+  const tokens = cleaned.split(/\s+/);
+  const scored: string[] = [];
+  const seen = new Set<string>();
+
+  const pushTerm = (candidate: string): boolean => {
+    const token = candidate.replace(/^[./-]+|[./-]+$/g, "");
+    if (token.length < 2) return false;
+    const lowered = token.toLowerCase();
+    if (STOPWORDS.has(lowered)) return false;
+    if (/^\d{1,2}$/.test(token)) return false;
+    if (seen.has(lowered)) return false;
+    seen.add(lowered);
+    scored.push(token);
+    return scored.length >= maxTerms;
+  };
+
+  for (const raw of tokens) {
+    const token = raw.replace(/^[./-]+|[./-]+$/g, "");
+    if (token.length < 2) continue;
+    if (pushTerm(token)) break;
+    if (/[/_.-]|[a-z][A-Z]/.test(token)) {
+      let full = false;
+      for (const part of splitIdentifierParts(token)) {
+        if (pushTerm(part)) {
+          full = true;
+          break;
+        }
+      }
+      if (full) break;
+    }
+  }
+
+  return scored.join(" ");
+}
+
+function buildCharTrigrams(text: string): Set<string> {
+  const norm = text
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}\s]+/gu, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  const grams = new Set<string>();
+  if (norm.length < 3) {
+    if (norm) grams.add(norm);
+    return grams;
+  }
+  const limit = Math.min(norm.length - 2, 1200);
+  for (let i = 0; i < limit; i += 1) {
+    grams.add(norm.slice(i, i + 3));
+  }
+  return grams;
+}
+
+export function computeFuzzySimilarity(query: string, candidate: string): number {
+  const queryKeywords = extractKeywordsForSearch(query, 12)
+    .toLowerCase()
+    .split(/\s+/)
+    .filter((w) => w.length >= 2);
+  if (queryKeywords.length === 0) return 0;
+
+  const candLower = candidate.toLowerCase();
+  if (!candLower.trim()) return 0;
+
+  let tokenHits = 0;
+  for (const kw of queryKeywords) {
+    if (candLower.includes(kw)) {
+      tokenHits += 1;
+    } else if (kw.length >= 5) {
+      const stem = kw.slice(0, Math.max(4, kw.length - 2));
+      if (candLower.includes(stem)) {
+        tokenHits += 0.7;
+      }
+    }
+  }
+  const tokenScore = tokenHits / queryKeywords.length;
+
+  const qGrams = buildCharTrigrams(queryKeywords.join(" "));
+  const cGrams = buildCharTrigrams(candLower);
+  let gramHits = 0;
+  for (const g of qGrams) {
+    if (cGrams.has(g)) gramHits += 1;
+  }
+  const trigramContainment = qGrams.size > 0 ? gramHits / qGrams.size : 0;
+
+  return tokenScore * 0.65 + trigramContainment * 0.35;
+}
+
+export function extractQueryFocusedSnippet(
+  text: string,
+  query: string,
+  maxChars = 560,
+): string {
+  const clean = text.replace(/\s+/g, " ").trim();
+  if (clean.length <= maxChars) return clean;
+
+  const keywords = extractKeywordsForSearch(query, 10)
+    .toLowerCase()
+    .split(/\s+/)
+    .filter((k) => k.length >= 3);
+
+  if (keywords.length > 0) {
+    const lowered = clean.toLowerCase();
+    let bestIdx = -1;
+    for (const kw of keywords) {
+      const idx = lowered.indexOf(kw);
+      if (idx !== -1 && (bestIdx === -1 || idx < bestIdx)) {
+        bestIdx = idx;
+      }
+    }
+
+    if (bestIdx > 100) {
+      const start = Math.max(0, bestIdx - 110);
+      const windowBudget = Math.max(80, maxChars - 18);
+      const slice = clean.slice(start, start + windowBudget).trim();
+      const prefix = start > 0 ? "..." : "";
+      const suffix = start + windowBudget < clean.length ? " [...truncated]" : "";
+      return `${prefix}${slice}${suffix}`;
+    }
+  }
+
+  return truncateChars(clean, maxChars);
+}
+
+function extractFilePaths(text: string, maxFiles = 10): string[] {
+  const matches = text.match(
+    /(?:^|[\s"'`(])((?:[a-zA-Z0-9_.-]+[\\/])+[a-zA-Z0-9_.-]+\.[a-zA-Z0-9]{1,8}|\.env|package\.json|tsconfig\.json|README\.md|memory\.md)/g,
+  );
+  if (!matches) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of matches) {
+    const clean = raw.replace(/^[\s"'`(]+/, "").replace(/\\/g, "/");
+    if (clean.length > 100 || /^https?:\/\//i.test(clean)) continue;
+    const key = clean.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(clean);
+    if (out.length >= maxFiles) break;
+  }
+  return out;
+}
+
+export function extractUserRequestText(text: string): string | null {
+  const match = text.match(/<userRequest>([\s\S]*?)<\/userRequest>/i);
+  if (!match) return null;
+  const inner = match[1].trim();
+  return inner.length > 0 ? inner : null;
+}
+
+export function isToolResultOnlyUserMessage(text: string): boolean {
+  const lines = text
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  if (lines.length === 0) return false;
+  return lines.every((l) => /^\[tool_result:[^\]]*\]/i.test(l));
+}
+
+export function isScaffoldingUserMessage(text: string): boolean {
+  if (extractUserRequestText(text) !== null) return false;
+  const trimmed = text.trim();
+  if (!trimmed) return true;
+  return (
+    /^You are an expert AI programming assistant\b/i.test(trimmed) ||
+    /^<(?:environment_info|workspace_info|context|editorContext|reminderInstructions)\b/i.test(
+      trimmed,
+    )
+  );
+}
+
+function isBoilerplateGoalLine(goalLine: string): boolean {
+  const body = goalLine.replace(/^Goal:\s*/i, "").trim();
+  return isScaffoldingUserMessage(body);
+}
+
+function summarizeSingleTurn(role: string, contentText: string): string | null {
+  const normalized = contentText.replace(/\s+/g, " ").trim();
+  if (!normalized) return null;
+
+  if (role === "tool") {
+    const hasError = /\b(error|failed|exception|enoent|econnrefused|fatal|400|401|403|404|500)\b/i.test(
+      normalized,
+    );
+    if (!hasError && normalized.length > 220) {
+      return `tool: ${truncateChars(normalized, 120)}`;
+    }
+    return `tool: ${truncateChars(normalized, 180)}`;
+  }
+
+  if (role === "user") {
+    const userReq = extractUserRequestText(contentText);
+    if (userReq) {
+      return `user: ${truncateChars(userReq.replace(/\s+/g, " "), 220)}`;
+    }
+    if (isScaffoldingUserMessage(normalized)) {
+      return null;
+    }
+    return `user: ${truncateChars(normalized, 200)}`;
+  }
+
+  if (role === "assistant") {
+    return `assistant: ${truncateChars(normalized, 220)}`;
+  }
+
+  return `${role}: ${truncateChars(normalized, 160)}`;
+}
+
+export function compactEvictedTurns(
+  existingSummary: string,
+  evictedTurns: Array<{ seq: number; role: string; contentText: string }>,
+  maxChars = 2800,
+): string {
+  if (evictedTurns.length === 0) return existingSummary;
+
+  let goalLine = "";
+  const fileSet = new Set<string>();
+  const filesOrder: string[] = [];
+  const progressLines: string[] = [];
+
+  const addFiles = (paths: string[]): void => {
+    for (const p of paths) {
+      const key = p.toLowerCase();
+      if (fileSet.has(key)) continue;
+      fileSet.add(key);
+      filesOrder.push(p);
+    }
+  };
+
+  if (existingSummary.trim()) {
+    const lines = existingSummary.split(/\r?\n/);
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      if (trimmed.startsWith("Goal:") && !goalLine) {
+        if (!isBoilerplateGoalLine(trimmed)) {
+          goalLine = trimmed;
+        }
+      } else if (trimmed.startsWith("Files:")) {
+        const body = trimmed.replace(/^Files:\s*/i, "");
+        addFiles(
+          body
+            .split(",")
+            .map((s) => s.trim())
+            .filter(Boolean),
+        );
+      } else if (trimmed.startsWith("- ")) {
+        progressLines.push(trimmed);
+      } else if (!trimmed.startsWith("Progress:")) {
+        progressLines.push(`- ${trimmed}`);
+      }
+    }
+  }
+
+  for (const turn of evictedTurns) {
+    if (turn.role === "user") {
+      const userReq = extractUserRequestText(turn.contentText);
+      if (userReq) {
+        goalLine = `Goal: ${truncateChars(userReq.replace(/\s+/g, " "), 240)}`;
+      } else if (!goalLine && !isScaffoldingUserMessage(turn.contentText)) {
+        const cleanUser = turn.contentText.replace(/\s+/g, " ").trim();
+        if (cleanUser) {
+          goalLine = `Goal: ${truncateChars(cleanUser, 240)}`;
+        }
+      }
+    }
+    if (!(turn.role === "user" && isScaffoldingUserMessage(turn.contentText))) {
+      addFiles(extractFilePaths(turn.contentText, 6));
+    }
+    const line = summarizeSingleTurn(turn.role, turn.contentText);
+    if (!line) continue;
+    const formatted = `- [#${turn.seq}] ${line}`;
+    if (progressLines[progressLines.length - 1] !== formatted) {
+      progressLines.push(formatted);
+    }
+  }
+
+  // Enforce maxChars by keeping Goal + Files + newest progress lines.
+  const headerParts: string[] = [];
+  if (goalLine) headerParts.push(goalLine);
+  if (filesOrder.length > 0) {
+    headerParts.push(`Files: ${filesOrder.slice(-10).join(", ")}`);
+  }
+  headerParts.push("Progress:");
+  const header = headerParts.join("\n");
+  const kept: string[] = [];
+  let used = header.length;
+
+  for (let i = progressLines.length - 1; i >= 0; i -= 1) {
+    const line = progressLines[i];
+    const needed = line.length + 1;
+    if (used + needed > maxChars) {
+      if (kept.length === 0) {
+        kept.unshift(truncateChars(line, Math.max(80, maxChars - used - 2)));
+      }
+      break;
+    }
+    kept.unshift(line);
+    used += needed;
+  }
+
+  return `${header}\n${kept.join("\n")}`.trim();
+}

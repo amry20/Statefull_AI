@@ -1,0 +1,15 @@
+{
+  "servers": {
+    "stateful-ai": {
+      "type": "stdio",
+      "command": "node",
+      "args": [
+        "--disable-warning=ExperimentalWarning",
+        "${workspaceFolder}/dist/index.js"
+      ],
+      "env": {
+        "STATEFUL_MCP_DB": "${workspaceFolder}/data/stateful-ai.db"
+      }
+    }
+  }
+}

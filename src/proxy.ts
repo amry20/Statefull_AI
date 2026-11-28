@@ -1,0 +1,2013 @@
+import http, { IncomingMessage, ServerResponse } from "node:http";
+import { URL } from "node:url";
+import {
+  compactEvictedTurns,
+  estimateTokens,
+  extractKeywordsForSearch,
+  extractUserRequestText,
+  isScaffoldingUserMessage,
+  isToolResultOnlyUserMessage,
+  sha256Hex,
+  truncateChars,
+  truncateHeadTail,
+} from "./compactor.js";
+import { MemoryRepository, SessionStateRecord } from "./memory.js";
+import {
+  DynamicToolsConfig,
+  ToolFormat,
+  extractForcedToolName,
+  extractUsedToolNamesFromMessages,
+  pruneToolsForRequest,
+} from "./tool-pruner.js";
+import { renderDashboardHtml } from "./ui.js";
+
+export interface StatefulProxyConfig {
+  upstream: string;
+  upstreamApiKey?: string;
+  defaultNamespace?: string;
+  recentMessages?: number;
+  recentTokenBudget?: number;
+  passThroughTokenBudget?: number;
+  contextTokenBudget?: number;
+  maxSummaryChars?: number;
+  maxOldToolChars?: number;
+  summaryModel?: string;
+  enabled?: boolean;
+  requestTimeoutMs?: number;
+  dynamicTools?: boolean;
+  maxTools?: number;
+  minToolsToFilter?: number;
+  minToolsTokenThreshold?: number;
+  toolTtlRequests?: number;
+  alwaysKeepTools?: string[];
+  maxSessionsPerNamespace?: number;
+  maxSessionAgeDays?: number;
+  autoMaintenanceIntervalMs?: number;
+}
+
+export interface StatefulProxyHandle {
+  server: http.Server;
+  close: () => Promise<void>;
+}
+
+interface NormalizedMessage {
+  role: string;
+  contentText: string;
+  msgHash: string;
+  tokenEst: number;
+  rawJson: string;
+}
+
+interface ParsedRoute {
+  namespace: string;
+  sessionId?: string;
+  upstreamPath: string;
+  search: string;
+}
+
+const DEFAULT_RECENT_MESSAGES = 8;
+const DEFAULT_RECENT_TOKEN_BUDGET = 4200;
+const DEFAULT_PASSTHROUGH_TOKEN_BUDGET = 4800;
+const DEFAULT_CONTEXT_TOKEN_BUDGET = 1800;
+const DEFAULT_MAX_SUMMARY_CHARS = 2800;
+const DEFAULT_MAX_OLD_TOOL_CHARS = 3500;
+const DEFAULT_TIMEOUT_MS = 180_000;
+const DEFAULT_MAX_TOOLS = 32;
+const DEFAULT_MIN_TOOLS_TO_FILTER = 20;
+const DEFAULT_MIN_TOOLS_TOKENS = 2500;
+const DEFAULT_TOOL_TTL_REQUESTS = 8;
+
+export function parseProxyRoute(
+  rawUrl: string,
+  headers: http.IncomingHttpHeaders,
+  defaultNamespace = "default",
+): ParsedRoute {
+  const parsed = new URL(rawUrl, "http://localhost");
+  let pathname = parsed.pathname || "/";
+  let urlNamespace: string | undefined;
+  let urlSession: string | undefined;
+
+  const nsSessionMatch = pathname.match(
+    /^\/ns\/([^/]+)\/s\/([^/]+)(\/.*)?$/,
+  );
+  if (nsSessionMatch) {
+    urlNamespace = decodeURIComponent(nsSessionMatch[1]);
+    urlSession = decodeURIComponent(nsSessionMatch[2]);
+    pathname = nsSessionMatch[3] || "/";
+  } else {
+    const nsMatch = pathname.match(/^\/ns\/([^/]+)(\/.*)?$/);
+    if (nsMatch) {
+      urlNamespace = decodeURIComponent(nsMatch[1]);
+      pathname = nsMatch[2] || "/";
+    } else {
+      const sMatch = pathname.match(/^\/s\/([^/]+)(\/.*)?$/);
+      if (sMatch) {
+        urlSession = decodeURIComponent(sMatch[1]);
+        pathname = sMatch[2] || "/";
+      }
+    }
+  }
+
+  const headerNs = firstHeaderValue(headers["x-stateful-namespace"]);
+  const headerSession = firstHeaderValue(headers["x-stateful-session"]);
+
+  return {
+    namespace: (headerNs || urlNamespace || defaultNamespace).trim() || "default",
+    sessionId: (headerSession || urlSession)?.trim() || undefined,
+    upstreamPath: pathname.startsWith("/") ? pathname : `/${pathname}`,
+    search: parsed.search || "",
+  };
+}
+
+export function buildUpstreamUrl(
+  upstreamBase: string,
+  upstreamPath: string,
+  search = "",
+): string {
+  const cleanBase = upstreamBase.replace(/\/+$/, "");
+  let cleanPath = upstreamPath.startsWith("/") ? upstreamPath : `/${upstreamPath}`;
+
+  // Prevent /v1/v1/... when upstream already ends with /v1 (standard for 9router).
+  if (/\/v1$/i.test(cleanBase) && /^\/v1(\/|$)/i.test(cleanPath)) {
+    cleanPath = cleanPath.replace(/^\/v1/i, "") || "/";
+  }
+
+  return `${cleanBase}${cleanPath}${search}`;
+}
+
+function firstHeaderValue(
+  value: string | string[] | undefined,
+): string | undefined {
+  if (Array.isArray(value)) return value[0];
+  return value;
+}
+
+function readBodyBuffer(req: IncomingMessage, maxBytes = 25 * 1024 * 1024): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let total = 0;
+    req.on("data", (chunk: Buffer) => {
+      total += chunk.length;
+      if (total > maxBytes) {
+        reject(new Error(`Request body exceeded ${maxBytes} bytes limit.`));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on("end", () => resolve(Buffer.concat(chunks)));
+    req.on("error", reject);
+  });
+}
+
+function extractOpenAIMessageText(msg: any): string {
+  const parts: string[] = [];
+
+  if (typeof msg?.content === "string") {
+    parts.push(msg.content);
+  } else if (Array.isArray(msg?.content)) {
+    for (const block of msg.content) {
+      if (typeof block === "string") {
+        parts.push(block);
+      } else if (block && typeof block === "object") {
+        if (typeof block.text === "string") parts.push(block.text);
+        else if (typeof block.content === "string") parts.push(block.content);
+        else if (block.type === "image_url") parts.push("[image]");
+      }
+    }
+  }
+
+  if (Array.isArray(msg?.tool_calls) && msg.tool_calls.length > 0) {
+    const calls = msg.tool_calls.map((tc: any) => {
+      const name = tc?.function?.name ?? tc?.name ?? "tool";
+      const args = tc?.function?.arguments ?? "";
+      return `call:${name}(${truncateChars(String(args), 200)})`;
+    });
+    parts.push(calls.join(" "));
+  }
+
+  if (msg?.tool_call_id) {
+    parts.unshift(`[tool_call_id=${msg.tool_call_id}]`);
+  }
+
+  return parts.join("\n").trim();
+}
+
+function normalizeOpenAIMessages(messages: any[]): NormalizedMessage[] {
+  return messages.map((msg) => {
+    const role = String(msg?.role || "user");
+    const contentText = extractOpenAIMessageText(msg);
+    const canonical = JSON.stringify({
+      role,
+      content: msg?.content ?? null,
+      tool_calls: msg?.tool_calls ?? null,
+      tool_call_id: msg?.tool_call_id ?? null,
+      name: msg?.name ?? null,
+    });
+    return {
+      role,
+      contentText,
+      msgHash: sha256Hex(canonical),
+      tokenEst: estimateTokens(contentText || canonical),
+      rawJson: truncateChars(canonical, 1000),
+    };
+  });
+}
+
+function extractAnthropicMessageText(msg: any): string {
+  const parts: string[] = [];
+  if (typeof msg?.content === "string") {
+    parts.push(msg.content);
+  } else if (Array.isArray(msg?.content)) {
+    for (const block of msg.content) {
+      if (!block || typeof block !== "object") continue;
+      if (block.type === "text" && typeof block.text === "string") {
+        parts.push(block.text);
+      } else if (block.type === "thinking" && typeof block.thinking === "string") {
+        parts.push(`[thinking] ${truncateChars(block.thinking, 200)}`);
+      } else if (block.type === "tool_use") {
+        parts.push(
+          `call:${block.name ?? "tool"}(${truncateChars(JSON.stringify(block.input ?? {}), 200)})`,
+        );
+      } else if (block.type === "tool_result") {
+        const resText =
+          typeof block.content === "string"
+            ? block.content
+            : Array.isArray(block.content)
+              ? block.content
+                  .map((c: any) => (typeof c?.text === "string" ? c.text : ""))
+                  .join(" ")
+              : JSON.stringify(block.content ?? "");
+        parts.push(`[tool_result:${block.tool_use_id ?? ""}] ${resText}`);
+      }
+    }
+  }
+  return parts.join("\n").trim();
+}
+
+function normalizeAnthropicMessages(messages: any[]): NormalizedMessage[] {
+  return messages.map((msg) => {
+    const role = String(msg?.role || "user");
+    const contentText = extractAnthropicMessageText(msg);
+    const canonical = JSON.stringify({
+      role,
+      content: msg?.content ?? null,
+    });
+    return {
+      role,
+      contentText,
+      msgHash: sha256Hex(canonical),
+      tokenEst: estimateTokens(contentText || canonical),
+      rawJson: truncateChars(canonical, 1000),
+    };
+  });
+}
+
+function deriveSessionId(
+  namespace: string,
+  normalized: NormalizedMessage[],
+  explicitSessionId?: string,
+): string {
+  if (explicitSessionId) return explicitSessionId;
+  const first = normalized[0];
+  if (!first) return `${namespace}:ephemeral`;
+  return `auto-${sha256Hex(`${namespace}\0${first.msgHash}`).slice(0, 16)}`;
+}
+
+/**
+ * Find the largest safe cut index `cutIdx` in `nonSystem` such that:
+ * 1) We keep at least `minRecent` messages (and stay near `recentTokenBudget`).
+ * 2) We never orphan a `tool` message from its preceding `assistant(tool_calls)`.
+ */
+export function findSafeOpenAICutIndex(
+  messages: any[],
+  normalized: NormalizedMessage[],
+  minRecent: number,
+  recentTokenBudget: number,
+): number {
+  const n = messages.length;
+  if (n <= minRecent) return 0;
+
+  let keepFrom = Math.max(0, n - minRecent);
+  let keptTokens = 0;
+  for (let i = keepFrom; i < n; i += 1) {
+    keptTokens += normalized[i].tokenEst;
+  }
+
+  // Expand backwards while under token budget if desired, or keep at least minRecent.
+  while (keepFrom > 0 && keptTokens + normalized[keepFrom - 1].tokenEst <= recentTokenBudget) {
+    keepFrom -= 1;
+    keptTokens += normalized[keepFrom].tokenEst;
+  }
+
+  // Move keepFrom backwards until it sits on a clean boundary (never on role==='tool'
+  // and never right after an assistant message that has tool_calls).
+  while (keepFrom > 0) {
+    const curr = messages[keepFrom];
+    const prev = messages[keepFrom - 1];
+    const currIsTool = String(curr?.role) === "tool";
+    const prevHasToolCalls =
+      String(prev?.role) === "assistant" &&
+      Array.isArray(prev?.tool_calls) &&
+      prev.tool_calls.length > 0;
+    if (currIsTool || prevHasToolCalls) {
+      keepFrom -= 1;
+    } else {
+      break;
+    }
+  }
+
+  return keepFrom;
+}
+
+function hasAnthropicBlockType(msg: any, blockType: string): boolean {
+  return (
+    Array.isArray(msg?.content) &&
+    msg.content.some((b: any) => b && typeof b === "object" && b.type === blockType)
+  );
+}
+
+/**
+ * Find safe cut index for Anthropic `messages[]` so `assistant(tool_use)`
+ * and its following `user(tool_result)` are never split.
+ */
+export function findSafeAnthropicCutIndex(
+  messages: any[],
+  normalized: NormalizedMessage[],
+  minRecent: number,
+  recentTokenBudget: number,
+): number {
+  const n = messages.length;
+  if (n <= minRecent) return 0;
+
+  let keepFrom = Math.max(0, n - minRecent);
+  let keptTokens = 0;
+  for (let i = keepFrom; i < n; i += 1) {
+    keptTokens += normalized[i].tokenEst;
+  }
+
+  while (keepFrom > 0 && keptTokens + normalized[keepFrom - 1].tokenEst <= recentTokenBudget) {
+    keepFrom -= 1;
+    keptTokens += normalized[keepFrom].tokenEst;
+  }
+
+  while (keepFrom > 0) {
+    const curr = messages[keepFrom];
+    const prev = messages[keepFrom - 1];
+    const currHasToolResult = hasAnthropicBlockType(curr, "tool_result");
+    const prevHasToolUse =
+      String(prev?.role) === "assistant" && hasAnthropicBlockType(prev, "tool_use");
+    // Anthropic also requires conversation to start with role === "user"
+    const currIsAssistant = String(curr?.role) === "assistant";
+    if (currHasToolResult || prevHasToolUse || currIsAssistant) {
+      keepFrom -= 1;
+    } else {
+      break;
+    }
+  }
+
+  return keepFrom;
+}
+
+function capOldOpenAIToolOutputs(recentMessages: any[], maxOldToolChars: number): any[] {
+  // Never truncate tool results belonging to the latest turn (trailing tool/user messages).
+  let lastNonToolUserIdx = recentMessages.length - 1;
+  while (lastNonToolUserIdx >= 0 && String(recentMessages[lastNonToolUserIdx]?.role) === "tool") {
+    lastNonToolUserIdx -= 1;
+  }
+
+  return recentMessages.map((msg, idx) => {
+    if (
+      idx < lastNonToolUserIdx &&
+      String(msg?.role) === "tool" &&
+      typeof msg?.content === "string" &&
+      msg.content.length > maxOldToolChars
+    ) {
+      return {
+        ...msg,
+        content: truncateChars(msg.content, maxOldToolChars),
+      };
+    }
+    return msg;
+  });
+}
+
+function capOldAnthropicToolOutputs(recentMessages: any[], maxOldToolChars: number): any[] {
+  const protectFrom = Math.max(0, recentMessages.length - 2);
+  return recentMessages.map((msg, idx) => {
+    if (idx >= protectFrom || !Array.isArray(msg?.content)) return msg;
+    let changed = false;
+    const nextContent = msg.content.map((block: any) => {
+      if (
+        block?.type === "tool_result" &&
+        typeof block?.content === "string" &&
+        block.content.length > maxOldToolChars
+      ) {
+        changed = true;
+        return {
+          ...block,
+          content: truncateChars(block.content, maxOldToolChars),
+        };
+      }
+      return block;
+    });
+    return changed ? { ...msg, content: nextContent } : msg;
+  });
+}
+
+function injectContextIntoOpenAISystem(
+  systemMessages: any[],
+  contextText: string,
+): any[] {
+  if (!contextText.trim()) return systemMessages;
+  if (systemMessages.length === 0) {
+    return [{ role: "system", content: contextText }];
+  }
+
+  const first = systemMessages[0];
+  let updatedFirst: any;
+  if (typeof first?.content === "string") {
+    updatedFirst = {
+      ...first,
+      content: `${first.content}\n\n---\n${contextText}`,
+    };
+  } else if (Array.isArray(first?.content)) {
+    updatedFirst = {
+      ...first,
+      content: [...first.content, { type: "text", text: `\n\n---\n${contextText}` }],
+    };
+  } else {
+    updatedFirst = {
+      ...first,
+      content: contextText,
+    };
+  }
+
+  return [updatedFirst, ...systemMessages.slice(1)];
+}
+
+function injectContextIntoAnthropicSystem(
+  systemField: unknown,
+  contextText: string,
+): unknown {
+  if (!contextText.trim()) return systemField;
+  if (typeof systemField === "string") {
+    return systemField.trim()
+      ? `${systemField}\n\n---\n${contextText}`
+      : contextText;
+  }
+  if (Array.isArray(systemField)) {
+    return [...systemField, { type: "text", text: `\n\n---\n${contextText}` }];
+  }
+  return contextText;
+}
+
+function findActiveUserRequest(
+  normalized: NormalizedMessage[],
+): { index: number; text: string } | null {
+  for (let i = normalized.length - 1; i >= 0; i -= 1) {
+    if (normalized[i].role !== "user") continue;
+    const extracted = extractUserRequestText(normalized[i].contentText);
+    if (extracted) {
+      return { index: i, text: extracted };
+    }
+  }
+
+  for (let i = normalized.length - 1; i >= 0; i -= 1) {
+    if (normalized[i].role !== "user") continue;
+    const trimmed = normalized[i].contentText.trim();
+    if (
+      trimmed &&
+      !isScaffoldingUserMessage(trimmed) &&
+      !isToolResultOnlyUserMessage(trimmed)
+    ) {
+      return { index: i, text: trimmed };
+    }
+  }
+
+  for (let i = normalized.length - 1; i >= 0; i -= 1) {
+    if (normalized[i].role !== "user") continue;
+    const trimmed = normalized[i].contentText.trim();
+    if (trimmed) {
+      return { index: i, text: trimmed };
+    }
+  }
+
+  return null;
+}
+
+function findLatestUserQuery(normalized: NormalizedMessage[]): string {
+  return (
+    findActiveUserRequest(normalized)?.text ??
+    normalized[normalized.length - 1]?.contentText ??
+    ""
+  );
+}
+
+function buildRetrievalQuery(
+  normalized: NormalizedMessage[],
+  activeUser: { index: number; text: string } | null,
+): string {
+  const rawBase = activeUser?.text ?? findLatestUserQuery(normalized);
+  const base =
+    rawBase.length > 800
+      ? `${rawBase.slice(-800)} ${rawBase.slice(0, 600)}`
+      : rawBase;
+  const baseTerms = extractKeywordsForSearch(base, 12)
+    .split(/\s+/)
+    .filter(Boolean);
+  if (baseTerms.length >= 3) {
+    return base;
+  }
+
+  const seen = new Set(baseTerms.map((t) => t.toLowerCase()));
+  const extra: string[] = [];
+  const startIdx = (activeUser?.index ?? normalized.length) - 1;
+  let inspected = 0;
+
+  for (let i = startIdx; i >= 0 && inspected < 4 && extra.length < 10; i -= 1) {
+    const msg = normalized[i];
+    const text = msg.contentText.trim();
+    if (!text) continue;
+    if (msg.role === "user" && isScaffoldingUserMessage(text)) continue;
+    if (msg.role === "assistant" && /^call:/.test(text)) continue;
+    if (
+      msg.role === "tool" &&
+      !/\b(error|failed|exception|enoent|econnrefused|fatal|400|401|403|404|500)\b/i.test(text)
+    ) {
+      continue;
+    }
+
+    inspected += 1;
+    const cleaned =
+      msg.role === "user" ? extractUserRequestText(text) ?? text : text;
+    for (const term of extractKeywordsForSearch(cleaned, 6).split(/\s+/)) {
+      if (!term) continue;
+      const lower = term.toLowerCase();
+      if (seen.has(lower)) continue;
+      seen.add(lower);
+      extra.push(term);
+      if (extra.length >= 10) break;
+    }
+  }
+
+  return extra.length > 0 ? `${base} ${extra.join(" ")}`.trim() : base;
+}
+
+function appendActiveRequestToContext(
+  contextText: string,
+  activeRequestText: string,
+  maxChars = 2200,
+): string {
+  const clean = truncateHeadTail(activeRequestText.replace(/[ \t]+/g, " "), maxChars);
+  if (!clean) return contextText;
+  const activeBlock = `[Active User Request]\n${clean}`;
+  return contextText.trim() ? `${contextText}\n\n${activeBlock}` : activeBlock;
+}
+
+function detectToolLoopWarning(messages: any[], format: ToolFormat): string {
+  const counts = new Map<string, number>();
+  for (const msg of messages) {
+    if (!msg || typeof msg !== "object") continue;
+    if (format === "openai-chat" && Array.isArray(msg.tool_calls)) {
+      for (const tc of msg.tool_calls) {
+        const name = tc?.function?.name ?? tc?.name;
+        if (typeof name === "string" && name.trim()) {
+          counts.set(name.trim(), (counts.get(name.trim()) ?? 0) + 1);
+        }
+      }
+    } else if (format === "anthropic" && Array.isArray(msg.content)) {
+      for (const block of msg.content) {
+        if (block?.type === "tool_use" && typeof block.name === "string" && block.name.trim()) {
+          counts.set(block.name.trim(), (counts.get(block.name.trim()) ?? 0) + 1);
+        }
+      }
+    } else if (format === "openai-responses") {
+      if (msg.type === "function_call" && typeof msg.name === "string" && msg.name.trim()) {
+        counts.set(msg.name.trim(), (counts.get(msg.name.trim()) ?? 0) + 1);
+      }
+    }
+  }
+
+  let topTool = "";
+  let topCount = 0;
+  for (const [name, count] of counts.entries()) {
+    if (count > topCount) {
+      topTool = name;
+      topCount = count;
+    }
+  }
+  if (topCount < 4) return "";
+  return `[Loop Guard] You called "${topTool}" ${topCount} times in recent steps. Stop repeating broad file/DB inspections, synthesize what you already observed, and answer the user directly unless one specific missing detail blocks you.`;
+}
+
+function joinContextSections(...sections: string[]): string {
+  return sections.map((s) => s.trim()).filter(Boolean).join("\n\n");
+}
+
+function buildForwardHeaders(
+  reqHeaders: http.IncomingHttpHeaders,
+  upstreamApiKey?: string,
+  isAnthropic = false,
+): Record<string, string> {
+  const out: Record<string, string> = {};
+  const hopByHop = new Set([
+    "host",
+    "connection",
+    "content-length",
+    "accept-encoding",
+    "transfer-encoding",
+    "keep-alive",
+    "proxy-connection",
+    "upgrade",
+    "x-stateful-namespace",
+    "x-stateful-session",
+    "x-stateful-upstream",
+    "x-stateful-bypass",
+    "x-stateful-bypass-tools",
+  ]);
+
+  for (const [k, v] of Object.entries(reqHeaders)) {
+    const lower = k.toLowerCase();
+    if (hopByHop.has(lower) || v === undefined) continue;
+    out[k] = Array.isArray(v) ? v.join(", ") : v;
+  }
+
+  if (upstreamApiKey) {
+    if (isAnthropic && !out["x-api-key"] && !out["authorization"] && !out["Authorization"]) {
+      out["x-api-key"] = upstreamApiKey;
+    } else if (!out["authorization"] && !out["Authorization"] && !out["x-api-key"]) {
+      out["authorization"] = `Bearer ${upstreamApiKey}`;
+    }
+  }
+
+  return out;
+}
+
+const inFlightSummaryRefinements = new Set<string>();
+
+function extractSummaryResponseText(data: any): string {
+  const msgContent = data?.choices?.[0]?.message?.content;
+  if (typeof msgContent === "string" && msgContent.trim()) {
+    return msgContent.trim();
+  }
+  if (Array.isArray(msgContent)) {
+    const joined = msgContent
+      .map((b: any) =>
+        typeof b === "string" ? b : typeof b?.text === "string" ? b.text : "",
+      )
+      .join("")
+      .trim();
+    if (joined) return joined;
+  }
+  if (typeof data?.output_text === "string" && data.output_text.trim()) {
+    return data.output_text.trim();
+  }
+  if (Array.isArray(data?.content)) {
+    const joined = data.content
+      .map((b: any) => (b?.type === "text" && typeof b?.text === "string" ? b.text : ""))
+      .join("")
+      .trim();
+    if (joined) return joined;
+  }
+  return "";
+}
+
+function scheduleBackgroundSummaryRefinement(options: {
+  repository: MemoryRepository;
+  upstreamBase: string;
+  headers: Record<string, string>;
+  summaryModel: string;
+  namespace: string;
+  sessionId: string;
+  currentSummary: string;
+  lastCompactedSeq: number;
+  evicted: Array<{ seq: number; role: string; contentText: string }>;
+  maxSummaryChars: number;
+}): void {
+  const lockKey = `${options.namespace}\0${options.sessionId}`;
+  if (inFlightSummaryRefinements.has(lockKey)) {
+    return;
+  }
+  inFlightSummaryRefinements.add(lockKey);
+
+  const promptText = [
+    "Merge the previous session summary and newly evicted turns into a dense factual engineering digest (<= 450 words).",
+    "Preserve exact file paths, function/symbol names, decisions, errors, and current goal.",
+    "",
+    `Previous summary:\n${options.currentSummary || "(none)"}`,
+    "",
+    "Newly evicted turns:",
+    ...options.evicted.map(
+      (t) => `[#${t.seq} ${t.role}] ${truncateChars(t.contentText.replace(/\s+/g, " "), 320)}`,
+    ),
+  ].join("\n");
+
+  const target = buildUpstreamUrl(options.upstreamBase, "/v1/chat/completions");
+  const reqHeaders: Record<string, string> = {
+    "content-type": "application/json",
+  };
+  if (options.headers["authorization"]) {
+    reqHeaders["authorization"] = options.headers["authorization"];
+  } else if (options.headers["Authorization"]) {
+    reqHeaders["authorization"] = options.headers["Authorization"];
+  } else if (options.headers["x-api-key"]) {
+    reqHeaders["authorization"] = `Bearer ${options.headers["x-api-key"]}`;
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 45_000);
+
+  void fetch(target, {
+    method: "POST",
+    headers: reqHeaders,
+    signal: controller.signal,
+    body: JSON.stringify({
+      model: options.summaryModel,
+      stream: false,
+      temperature: 0.1,
+      max_tokens: 4000,
+      messages: [
+        {
+          role: "system",
+          content:
+            "You are a concise technical session memory compactor. Output only the final digest directly without step-by-step reasoning.",
+        },
+        { role: "user", content: promptText },
+      ],
+    }),
+  })
+    .then(async (res) => {
+      if (!res.ok) {
+        let errText = "";
+        try {
+          errText = await res.text();
+        } catch {
+          errText = "";
+        }
+        const msg = `HTTP ${res.status}: ${truncateChars(errText || res.statusText || "error", 200)}`;
+        options.repository.recordSummaryRefinementError(
+          options.namespace,
+          options.sessionId,
+          msg,
+        );
+        console.warn(
+          `[stateful-summary] failed for ${options.namespace}/${options.sessionId} (${options.summaryModel}): ${msg}`,
+        );
+        return;
+      }
+      const data = (await res.json()) as any;
+      const refined = extractSummaryResponseText(data);
+      if (refined) {
+        const latest = options.repository.getSessionState(
+          options.namespace,
+          options.sessionId,
+        );
+        const targetSeq =
+          latest && latest.lastCompactedSeq > options.lastCompactedSeq
+            ? latest.lastCompactedSeq
+            : options.lastCompactedSeq;
+
+        let finalSummary = truncateChars(refined, options.maxSummaryChars);
+        if (targetSeq > options.lastCompactedSeq) {
+          const deltaTurns = options.repository.getTurns(
+            options.namespace,
+            options.sessionId,
+            {
+              fromSeq: options.lastCompactedSeq + 1,
+              toSeqExclusive: targetSeq + 1,
+            },
+          );
+          if (deltaTurns.length > 0) {
+            finalSummary = compactEvictedTurns(
+              refined,
+              deltaTurns,
+              options.maxSummaryChars,
+            );
+          }
+        }
+
+        options.repository.upsertSessionSummary({
+          namespace: options.namespace,
+          sessionId: options.sessionId,
+          summary: finalSummary,
+          lastCompactedSeq: targetSeq,
+          summarySource: `llm:${options.summaryModel}`,
+          summaryRefinedAt: new Date().toISOString(),
+          summaryError: null,
+        });
+        console.log(
+          `[stateful-summary] refined ${options.namespace}/${options.sessionId} via ${options.summaryModel} (seq <= ${targetSeq})`,
+        );
+      } else {
+        const finishReason = data?.choices?.[0]?.finish_reason ?? "unknown";
+        const msg = `Summary model returned empty content (finish_reason=${String(finishReason)})`;
+        options.repository.recordSummaryRefinementError(
+          options.namespace,
+          options.sessionId,
+          msg,
+        );
+        console.warn(
+          `[stateful-summary] failed for ${options.namespace}/${options.sessionId} (${options.summaryModel}): ${msg}`,
+        );
+      }
+    })
+    .catch((err) => {
+      const msg = err instanceof Error ? err.message : String(err);
+      options.repository.recordSummaryRefinementError(
+        options.namespace,
+        options.sessionId,
+        msg,
+      );
+      console.warn(
+        `[stateful-summary] failed for ${options.namespace}/${options.sessionId} (${options.summaryModel}): ${msg}`,
+      );
+    })
+    .finally(() => {
+      clearTimeout(timer);
+      inFlightSummaryRefinements.delete(lockKey);
+    });
+}
+
+async function forwardAndPipeResponse(
+  upstreamRes: Response,
+  res: ServerResponse,
+  extraHeaders: Record<string, string>,
+): Promise<void> {
+  const responseHeaders: Record<string, string> = {};
+  upstreamRes.headers.forEach((value, key) => {
+    const lower = key.toLowerCase();
+    if (
+      lower === "transfer-encoding" ||
+      lower === "connection" ||
+      lower === "content-encoding" ||
+      lower === "content-length"
+    ) {
+      return;
+    }
+    responseHeaders[key] = value;
+  });
+
+  for (const [k, v] of Object.entries(extraHeaders)) {
+    responseHeaders[k] = v;
+  }
+
+  res.writeHead(upstreamRes.status, responseHeaders);
+
+  if (!upstreamRes.body) {
+    res.end();
+    return;
+  }
+
+  const reader = upstreamRes.body.getReader();
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        res.write(Buffer.from(value));
+      }
+    }
+  } finally {
+    res.end();
+  }
+}
+
+function buildToolContextText(normalized: NormalizedMessage[]): string {
+  const parts: string[] = [];
+  for (let i = normalized.length - 1; i >= 0 && parts.length < 2; i -= 1) {
+    const m = normalized[i];
+    if (m.role !== "user") continue;
+    const text = m.contentText.trim();
+    if (!text || isScaffoldingUserMessage(text)) continue;
+    const extracted = extractUserRequestText(text) ?? text;
+    parts.unshift(truncateHeadTail(extracted, 400));
+  }
+  return parts.join("\n");
+}
+
+function applyDynamicTools(options: {
+  repository: MemoryRepository;
+  namespace: string;
+  sessionId: string;
+  existingState?: SessionStateRecord;
+  payload: any;
+  format: ToolFormat;
+  forwardedMessages: any[];
+  normalized: NormalizedMessage[];
+  bypassTools: boolean;
+  dynamicToolsConfig: DynamicToolsConfig;
+  diagHeaders: Record<string, string>;
+}): {
+  toolsOriginalTokens: number;
+  toolsSentTokens: number;
+  hiddenGroupsNotice: string;
+  modified: boolean;
+} {
+  const { payload, format, bypassTools, dynamicToolsConfig, diagHeaders } = options;
+  if (
+    bypassTools ||
+    !dynamicToolsConfig.enabled ||
+    !Array.isArray(payload.tools) ||
+    payload.tools.length === 0
+  ) {
+    return {
+      toolsOriginalTokens: 0,
+      toolsSentTokens: 0,
+      hiddenGroupsNotice: "",
+      modified: false,
+    };
+  }
+
+  const state =
+    options.existingState ??
+    options.repository.getSessionState(options.namespace, options.sessionId);
+  const activeUser = findActiveUserRequest(options.normalized);
+  const query = buildRetrievalQuery(options.normalized, activeUser);
+  const activeKeywordsCount = extractKeywordsForSearch(activeUser?.text ?? "", 12)
+    .split(/\s+/)
+    .filter(Boolean).length;
+  const contextText =
+    activeKeywordsCount < 3 ? buildToolContextText(options.normalized) : "";
+  const usedToolNames = extractUsedToolNamesFromMessages(
+    options.forwardedMessages,
+    format,
+  );
+  const forcedToolName = extractForcedToolName(payload.tool_choice, format);
+
+  const result = pruneToolsForRequest({
+    tools: payload.tools,
+    format,
+    query,
+    contextText,
+    usedToolNames,
+    forcedToolName,
+    stickyToolNames: state?.activeTools ?? [],
+    stickyLastUsed: state?.toolLastUsed ?? {},
+    currentRequestSeq: (state?.requestsTotal ?? 0) + 1,
+    config: dynamicToolsConfig,
+  });
+
+  diagHeaders["x-stateful-tools-original"] = String(result.originalCount);
+  diagHeaders["x-stateful-tools-sent"] = String(result.sentCount);
+  diagHeaders["x-stateful-tools-saved-tokens-est"] = String(result.savedTokensEst);
+
+  if (result.pruned) {
+    payload.tools = result.tools;
+    options.repository.upsertSessionActiveTools(
+      options.namespace,
+      options.sessionId,
+      result.nextStickyToolNames,
+      result.nextStickyLastUsed,
+    );
+  }
+
+  return {
+    toolsOriginalTokens: result.originalTokensEst,
+    toolsSentTokens: result.sentTokensEst,
+    hiddenGroupsNotice: result.hiddenGroupsNotice,
+    modified: result.pruned,
+  };
+}
+
+export function createStatefulProxyServer(
+  repository: MemoryRepository,
+  config: StatefulProxyConfig,
+): StatefulProxyHandle {
+  const savedSettings = repository.getProxySettings();
+  const defaultNamespace = config.defaultNamespace ?? "default";
+  let recentMessages =
+    savedSettings.recentMessages ?? config.recentMessages ?? DEFAULT_RECENT_MESSAGES;
+  const recentTokenBudget = config.recentTokenBudget ?? DEFAULT_RECENT_TOKEN_BUDGET;
+  const passThroughTokenBudget =
+    config.passThroughTokenBudget ?? DEFAULT_PASSTHROUGH_TOKEN_BUDGET;
+  let contextTokenBudget =
+    savedSettings.contextTokenBudget ??
+    config.contextTokenBudget ??
+    DEFAULT_CONTEXT_TOKEN_BUDGET;
+  const maxSummaryChars = config.maxSummaryChars ?? DEFAULT_MAX_SUMMARY_CHARS;
+  const maxOldToolChars = config.maxOldToolChars ?? DEFAULT_MAX_OLD_TOOL_CHARS;
+  let summaryModel: string | undefined =
+    savedSettings.summaryModel === undefined
+      ? config.summaryModel
+      : savedSettings.summaryModel || undefined;
+  const enabled = config.enabled ?? true;
+  const timeoutMs = config.requestTimeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const dynamicToolsConfig: DynamicToolsConfig = {
+    enabled: savedSettings.dynamicTools ?? config.dynamicTools ?? true,
+    maxTools: savedSettings.maxTools ?? config.maxTools ?? DEFAULT_MAX_TOOLS,
+    minToolsToFilter: config.minToolsToFilter ?? DEFAULT_MIN_TOOLS_TO_FILTER,
+    minToolsTokenThreshold:
+      config.minToolsTokenThreshold ?? DEFAULT_MIN_TOOLS_TOKENS,
+    toolTtlRequests: config.toolTtlRequests ?? DEFAULT_TOOL_TTL_REQUESTS,
+    alwaysKeepPatterns: config.alwaysKeepTools ?? [],
+  };
+
+  const maxSessionsPerNamespace = config.maxSessionsPerNamespace ?? 50;
+  const maxSessionAgeDays = config.maxSessionAgeDays ?? 30;
+  const maintenanceIntervalMs = config.autoMaintenanceIntervalMs ?? 6 * 60 * 60 * 1000;
+
+  const runAutoMaintenance = (): void => {
+    try {
+      const mRes = repository.runRetentionMaintenance({
+        maxSessionsPerNamespace,
+        maxSessionAgeDays,
+        trimCompactedRawJson: true,
+        vacuumIfNeeded: true,
+      });
+      if (mRes.trimmedRawJsonRows > 0 || mRes.prunedSessions > 0 || mRes.vacuumed) {
+        console.log(
+          `[stateful-maintenance] trimmed_raw=${mRes.trimmedRawJsonRows} pruned_sessions=${mRes.prunedSessions} vacuumed=${mRes.vacuumed} db_bytes=${mRes.dbSizeBytes}`,
+        );
+      }
+    } catch {
+      // Best-effort background maintenance
+    }
+  };
+  runAutoMaintenance();
+  const maintenanceTimer =
+    maintenanceIntervalMs > 0
+      ? setInterval(runAutoMaintenance, maintenanceIntervalMs)
+      : null;
+  maintenanceTimer?.unref();
+
+  const getPublicConfig = () => ({
+    recentMessages,
+    recentTokenBudget,
+    passThroughTokenBudget,
+    contextTokenBudget,
+    summaryModel: summaryModel ?? null,
+    dynamicTools: dynamicToolsConfig.enabled,
+    maxTools: dynamicToolsConfig.maxTools,
+    minToolsToFilter: dynamicToolsConfig.minToolsToFilter,
+    maxSessionsPerNamespace,
+    maxSessionAgeDays,
+  });
+
+  const server = http.createServer(async (req: IncomingMessage, res: ServerResponse) => {
+    try {
+      const method = (req.method || "GET").toUpperCase();
+      const route = parseProxyRoute(req.url || "/", req.headers, defaultNamespace);
+
+      if (method === "GET" && route.upstreamPath === "/health") {
+        const body = JSON.stringify({
+          ok: true,
+          service: "stateful-context-proxy",
+          upstream: config.upstream,
+          enabled,
+          config: getPublicConfig(),
+        });
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(body);
+        return;
+      }
+
+      if (method === "GET" && (route.upstreamPath === "/" || route.upstreamPath === "/ui")) {
+        res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+        res.end(renderDashboardHtml());
+        return;
+      }
+
+      if (method === "GET" && route.upstreamPath === "/stateful/stats") {
+        const parsed = new URL(req.url || "/", "http://localhost");
+        const ns = parsed.searchParams.get("namespace") || undefined;
+        const body = JSON.stringify({
+          stats: repository.getStats(ns),
+          sessions: repository.listSessionStates(ns, 30),
+        });
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(body);
+        return;
+      }
+
+      if (method === "GET" && route.upstreamPath === "/stateful/overview") {
+        const parsed = new URL(req.url || "/", "http://localhost");
+        const ns = parsed.searchParams.get("namespace") || undefined;
+        const q = parsed.searchParams.get("q") || "";
+        const stats = repository.getStats(ns);
+        const sessions = repository.listSessionStates(ns, 50);
+        const targetNs = ns ?? stats.namespaces[0] ?? defaultNamespace;
+        const body = JSON.stringify({
+          ok: true,
+          upstream: config.upstream,
+          enabled,
+          config: getPublicConfig(),
+          dbInfo: repository.getDatabaseMetrics(),
+          stats,
+          sessions,
+          activeNamespace: targetNs,
+          memories: repository.recall(targetNs, q, 20),
+          tasks: repository.listTasks(targetNs, { status: "all", limit: 30 }),
+          checkpoints: repository.latestCheckpoints(targetNs, 10),
+        });
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(body);
+        return;
+      }
+
+      if (method === "GET" && route.upstreamPath === "/stateful/turns") {
+        const parsed = new URL(req.url || "/", "http://localhost");
+        const ns = parsed.searchParams.get("namespace") || defaultNamespace;
+        const q = parsed.searchParams.get("q") || "";
+        const sessionId = parsed.searchParams.get("sessionId") || undefined;
+        const rawLimit = Number.parseInt(parsed.searchParams.get("limit") || "15", 10);
+        const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(rawLimit, 30)) : 15;
+        const turns = repository.searchTurns(ns, q, { sessionId, limit });
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            namespace: ns,
+            count: turns.length,
+            turns,
+          }),
+        );
+        return;
+      }
+
+      if (method === "GET" && route.upstreamPath === "/stateful/models") {
+        const target = buildUpstreamUrl(config.upstream, "/v1/models");
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 10_000);
+        try {
+          const headers: Record<string, string> = {};
+          if (config.upstreamApiKey) {
+            headers["authorization"] = `Bearer ${config.upstreamApiKey}`;
+          }
+          const upstreamRes = await fetch(target, { headers, signal: controller.signal });
+          if (!upstreamRes.ok) {
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(
+              JSON.stringify({
+                ok: false,
+                upstream: config.upstream,
+                models: [],
+                error: `Upstream /v1/models returned HTTP ${upstreamRes.status}`,
+              }),
+            );
+            return;
+          }
+          const json = (await upstreamRes.json()) as any;
+          const rawList: any[] = Array.isArray(json?.data)
+            ? json.data
+            : Array.isArray(json?.models)
+              ? json.models
+              : Array.isArray(json)
+                ? json
+                : [];
+          const modelSet = new Set<string>();
+          for (const item of rawList) {
+            const id = typeof item === "string" ? item : item?.id ?? item?.name;
+            if (typeof id === "string" && id.trim()) {
+              modelSet.add(id.trim());
+            }
+          }
+          const models = Array.from(modelSet).sort((a, b) => a.localeCompare(b));
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(
+            JSON.stringify({
+              ok: true,
+              upstream: config.upstream,
+              models,
+            }),
+          );
+        } catch (err) {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(
+            JSON.stringify({
+              ok: false,
+              upstream: config.upstream,
+              models: [],
+              error: err instanceof Error ? err.message : String(err),
+            }),
+          );
+        } finally {
+          clearTimeout(timer);
+        }
+        return;
+      }
+
+      if (method === "POST" && route.upstreamPath === "/stateful/config") {
+        const bodyBuf = await readBodyBuffer(req, 64 * 1024);
+        let parsed: any = null;
+        try {
+          parsed = JSON.parse(bodyBuf.toString("utf8"));
+        } catch {
+          res.writeHead(400, { "content-type": "application/json" });
+          res.end(JSON.stringify({ ok: false, error: "Invalid JSON body" }));
+          return;
+        }
+        if (!parsed || typeof parsed !== "object") {
+          res.writeHead(400, { "content-type": "application/json" });
+          res.end(JSON.stringify({ ok: false, error: "Body must be a JSON object" }));
+          return;
+        }
+
+        const patch: Record<string, any> = {};
+        if ("summaryModel" in parsed) {
+          patch.summaryModel =
+            typeof parsed.summaryModel === "string" && parsed.summaryModel.trim()
+              ? parsed.summaryModel.trim()
+              : null;
+        }
+        if (typeof parsed.dynamicTools === "boolean") {
+          patch.dynamicTools = parsed.dynamicTools;
+        }
+        if (typeof parsed.maxTools === "number" && Number.isFinite(parsed.maxTools)) {
+          patch.maxTools = Math.max(4, Math.min(128, Math.round(parsed.maxTools)));
+        }
+        if (typeof parsed.recentMessages === "number" && Number.isFinite(parsed.recentMessages)) {
+          patch.recentMessages = Math.max(2, Math.min(40, Math.round(parsed.recentMessages)));
+        }
+        if (
+          typeof parsed.contextTokenBudget === "number" &&
+          Number.isFinite(parsed.contextTokenBudget)
+        ) {
+          patch.contextTokenBudget = Math.max(
+            300,
+            Math.min(8000, Math.round(parsed.contextTokenBudget)),
+          );
+        }
+
+        const saved = repository.saveProxySettings(patch);
+        if (saved.summaryModel !== undefined) {
+          summaryModel = saved.summaryModel || undefined;
+        }
+        if (saved.dynamicTools !== undefined) {
+          dynamicToolsConfig.enabled = saved.dynamicTools;
+        }
+        if (saved.maxTools !== undefined) {
+          dynamicToolsConfig.maxTools = saved.maxTools;
+        }
+        if (saved.recentMessages !== undefined) {
+          recentMessages = saved.recentMessages;
+        }
+        if (saved.contextTokenBudget !== undefined) {
+          contextTokenBudget = saved.contextTokenBudget;
+        }
+
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ ok: true, config: getPublicConfig() }));
+        return;
+      }
+
+      if (method === "POST" && route.upstreamPath === "/stateful/maintenance") {
+        const result = repository.runRetentionMaintenance({
+          maxSessionsPerNamespace,
+          maxSessionAgeDays,
+          trimCompactedRawJson: true,
+          forceVacuum: true,
+        });
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ ok: true, result }));
+        return;
+      }
+
+      const upstreamBase =
+        firstHeaderValue(req.headers["x-stateful-upstream"])?.trim() || config.upstream;
+      const targetUrl = buildUpstreamUrl(upstreamBase, route.upstreamPath, route.search);
+      const bypass =
+        !enabled || firstHeaderValue(req.headers["x-stateful-bypass"]) === "1";
+      const bypassTools =
+        bypass || firstHeaderValue(req.headers["x-stateful-bypass-tools"]) === "1";
+
+      const isBodyMethod = method !== "GET" && method !== "HEAD";
+      const rawBody = isBodyMethod ? await readBodyBuffer(req) : undefined;
+
+      const isOpenAIChat =
+        method === "POST" && /^(\/v1)?\/chat\/completions$/i.test(route.upstreamPath);
+      const isAnthropicMessages =
+        method === "POST" && /^(\/v1)?\/messages$/i.test(route.upstreamPath);
+      const isOpenAIResponses =
+        method === "POST" && /^(\/v1)?\/responses$/i.test(route.upstreamPath);
+
+      const forwardHeaders = buildForwardHeaders(
+        req.headers,
+        config.upstreamApiKey,
+        isAnthropicMessages,
+      );
+
+      let outboundBody: Buffer | undefined = rawBody;
+      const diagHeaders: Record<string, string> = {
+        "x-stateful-namespace": route.namespace,
+        "x-stateful-mode": bypass ? "bypass" : "passthrough",
+      };
+
+      if (!bypass && rawBody && rawBody.length > 0 && (isOpenAIChat || isAnthropicMessages || isOpenAIResponses)) {
+        let payload: any;
+        try {
+          payload = JSON.parse(rawBody.toString("utf8"));
+        } catch {
+          payload = null;
+        }
+
+        if (payload && typeof payload === "object") {
+          if (isOpenAIChat && Array.isArray(payload.messages)) {
+            const systemMsgs: any[] = [];
+            const nonSystemMsgs: any[] = [];
+            for (const msg of payload.messages) {
+              const r = String(msg?.role || "");
+              if (r === "system" || r === "developer") {
+                systemMsgs.push(msg);
+              } else {
+                nonSystemMsgs.push(msg);
+              }
+            }
+
+            const normalized = normalizeOpenAIMessages(nonSystemMsgs);
+            const sessionId = deriveSessionId(
+              route.namespace,
+              normalized,
+              route.sessionId,
+            );
+            diagHeaders["x-stateful-session"] = sessionId;
+
+            repository.syncSessionTurns({
+              namespace: route.namespace,
+              sessionId,
+              messages: normalized,
+            });
+
+            const originalTokens = normalized.reduce((sum, m) => sum + m.tokenEst, 0);
+            diagHeaders["x-stateful-original-messages"] = String(nonSystemMsgs.length);
+            diagHeaders["x-stateful-original-tokens-est"] = String(originalTokens);
+
+            if (
+              nonSystemMsgs.length <= recentMessages ||
+              originalTokens <= passThroughTokenBudget
+            ) {
+              const toolRes = applyDynamicTools({
+                repository,
+                namespace: route.namespace,
+                sessionId,
+                payload,
+                format: "openai-chat",
+                forwardedMessages: nonSystemMsgs,
+                normalized,
+                bypassTools,
+                dynamicToolsConfig,
+                diagHeaders,
+              });
+              let extraNoticeTokens = 0;
+              if (toolRes.modified) {
+                const nextSystem = injectContextIntoOpenAISystem(
+                  systemMsgs,
+                  toolRes.hiddenGroupsNotice,
+                );
+                extraNoticeTokens = estimateTokens(toolRes.hiddenGroupsNotice);
+                outboundBody = Buffer.from(
+                  JSON.stringify({
+                    ...payload,
+                    messages: [...nextSystem, ...nonSystemMsgs],
+                  }),
+                  "utf8",
+                );
+              }
+              const totalOriginal = originalTokens + toolRes.toolsOriginalTokens;
+              const totalSent = originalTokens + toolRes.toolsSentTokens + extraNoticeTokens;
+              const saved = Math.max(0, totalOriginal - totalSent);
+              diagHeaders["x-stateful-mode"] = "passthrough-short";
+              diagHeaders["x-stateful-original-tokens-est"] = String(totalOriginal);
+              diagHeaders["x-stateful-sent-messages"] = String(nonSystemMsgs.length);
+              diagHeaders["x-stateful-sent-tokens-est"] = String(totalSent);
+              diagHeaders["x-stateful-saved-tokens-est"] = String(saved);
+              repository.recordProxyUsage({
+                namespace: route.namespace,
+                sessionId,
+                originalTokens: totalOriginal,
+                sentTokens: totalSent,
+              });
+            } else {
+              const cutIdx = findSafeOpenAICutIndex(
+                nonSystemMsgs,
+                normalized,
+                recentMessages,
+                recentTokenBudget,
+              );
+
+              if (cutIdx <= 0) {
+                const toolRes = applyDynamicTools({
+                  repository,
+                  namespace: route.namespace,
+                  sessionId,
+                  payload,
+                  format: "openai-chat",
+                  forwardedMessages: nonSystemMsgs,
+                  normalized,
+                  bypassTools,
+                  dynamicToolsConfig,
+                  diagHeaders,
+                });
+                let extraNoticeTokens = 0;
+                if (toolRes.modified) {
+                  const nextSystem = injectContextIntoOpenAISystem(
+                    systemMsgs,
+                    toolRes.hiddenGroupsNotice,
+                  );
+                  extraNoticeTokens = estimateTokens(toolRes.hiddenGroupsNotice);
+                  outboundBody = Buffer.from(
+                    JSON.stringify({
+                      ...payload,
+                      messages: [...nextSystem, ...nonSystemMsgs],
+                    }),
+                    "utf8",
+                  );
+                }
+                const totalOriginal = originalTokens + toolRes.toolsOriginalTokens;
+                const totalSent = originalTokens + toolRes.toolsSentTokens + extraNoticeTokens;
+                const saved = Math.max(0, totalOriginal - totalSent);
+                diagHeaders["x-stateful-mode"] = "passthrough-boundary";
+                diagHeaders["x-stateful-original-tokens-est"] = String(totalOriginal);
+                diagHeaders["x-stateful-sent-messages"] = String(nonSystemMsgs.length);
+                diagHeaders["x-stateful-sent-tokens-est"] = String(totalSent);
+                diagHeaders["x-stateful-saved-tokens-est"] = String(saved);
+                repository.recordProxyUsage({
+                  namespace: route.namespace,
+                  sessionId,
+                  originalTokens: totalOriginal,
+                  sentTokens: totalSent,
+                });
+              } else {
+                let state = repository.getSessionState(route.namespace, sessionId);
+                const lastCompactedSeq = state?.lastCompactedSeq ?? -1;
+                if (cutIdx - 1 > lastCompactedSeq) {
+                  const newlyEvicted: Array<{
+                    seq: number;
+                    role: string;
+                    contentText: string;
+                  }> = [];
+                  for (let seq = lastCompactedSeq + 1; seq < cutIdx; seq += 1) {
+                    newlyEvicted.push({
+                      seq,
+                      role: normalized[seq].role,
+                      contentText: normalized[seq].contentText,
+                    });
+                  }
+                  const updatedSummary = compactEvictedTurns(
+                    state?.summary ?? "",
+                    newlyEvicted,
+                    maxSummaryChars,
+                  );
+                  state = repository.upsertSessionSummary({
+                    namespace: route.namespace,
+                    sessionId,
+                    summary: updatedSummary,
+                    lastCompactedSeq: cutIdx - 1,
+                  });
+                  if (summaryModel) {
+                    scheduleBackgroundSummaryRefinement({
+                      repository,
+                      upstreamBase,
+                      headers: forwardHeaders,
+                      summaryModel: summaryModel,
+                      namespace: route.namespace,
+                      sessionId,
+                      currentSummary: state?.summary ?? "",
+                      lastCompactedSeq: cutIdx - 1,
+                      evicted: newlyEvicted,
+                      maxSummaryChars,
+                    });
+                  }
+                }
+
+                const activeUser = findActiveUserRequest(normalized);
+                const query = buildRetrievalQuery(normalized, activeUser);
+                const pack = repository.buildContextPack({
+                  namespace: route.namespace,
+                  sessionId,
+                  query,
+                  maxTokens: contextTokenBudget,
+                  excludeTurnSeqFrom: cutIdx,
+                });
+
+                const recentSlice = capOldOpenAIToolOutputs(
+                  nonSystemMsgs.slice(cutIdx),
+                  maxOldToolChars,
+                );
+                const activeEvicted = activeUser !== null && activeUser.index < cutIdx;
+                const contextText = activeEvicted
+                  ? appendActiveRequestToContext(pack.text, activeUser.text)
+                  : pack.text;
+                const pinnedUserMsg =
+                  activeEvicted &&
+                  recentSlice.length > 0 &&
+                  String(recentSlice[0]?.role) !== "user"
+                    ? {
+                        role: "user",
+                        content: `[Active User Request]\n${truncateHeadTail(activeUser.text, 2200)}`,
+                      }
+                    : null;
+                const forwardedRecent = pinnedUserMsg
+                  ? [pinnedUserMsg, ...recentSlice]
+                  : recentSlice;
+
+                const toolRes = applyDynamicTools({
+                  repository,
+                  namespace: route.namespace,
+                  sessionId,
+                  existingState: state,
+                  payload,
+                  format: "openai-chat",
+                  forwardedMessages: forwardedRecent,
+                  normalized,
+                  bypassTools,
+                  dynamicToolsConfig,
+                  diagHeaders,
+                });
+                const loopWarning = detectToolLoopWarning(recentSlice, "openai-chat");
+                const finalContextText = joinContextSections(
+                  contextText,
+                  toolRes.hiddenGroupsNotice,
+                  loopWarning,
+                );
+
+                const nextSystem = injectContextIntoOpenAISystem(
+                  systemMsgs,
+                  finalContextText,
+                );
+                const rewrittenPayload = {
+                  ...payload,
+                  messages: [...nextSystem, ...forwardedRecent],
+                };
+                outboundBody = Buffer.from(JSON.stringify(rewrittenPayload), "utf8");
+
+                const recentTokens = forwardedRecent.reduce(
+                  (sum, msg) => sum + estimateTokens(extractOpenAIMessageText(msg)),
+                  0,
+                );
+                const totalOriginal = originalTokens + toolRes.toolsOriginalTokens;
+                const sentTokens =
+                  estimateTokens(finalContextText) + recentTokens + toolRes.toolsSentTokens;
+                const savedTokens = Math.max(0, totalOriginal - sentTokens);
+
+                diagHeaders["x-stateful-mode"] = "compacted";
+                diagHeaders["x-stateful-original-tokens-est"] = String(totalOriginal);
+                diagHeaders["x-stateful-sent-messages"] = String(forwardedRecent.length);
+                diagHeaders["x-stateful-sent-tokens-est"] = String(sentTokens);
+                diagHeaders["x-stateful-saved-tokens-est"] = String(savedTokens);
+
+                repository.recordProxyUsage({
+                  namespace: route.namespace,
+                  sessionId,
+                  originalTokens: totalOriginal,
+                  sentTokens,
+                });
+              }
+            }
+          } else if (isAnthropicMessages && Array.isArray(payload.messages)) {
+            const nonSystemMsgs = payload.messages;
+            const normalized = normalizeAnthropicMessages(nonSystemMsgs);
+            const sessionId = deriveSessionId(
+              route.namespace,
+              normalized,
+              route.sessionId,
+            );
+            diagHeaders["x-stateful-session"] = sessionId;
+
+            repository.syncSessionTurns({
+              namespace: route.namespace,
+              sessionId,
+              messages: normalized,
+            });
+
+            const originalTokens = normalized.reduce((sum, m) => sum + m.tokenEst, 0);
+            diagHeaders["x-stateful-original-messages"] = String(nonSystemMsgs.length);
+            diagHeaders["x-stateful-original-tokens-est"] = String(originalTokens);
+
+            if (
+              nonSystemMsgs.length <= recentMessages ||
+              originalTokens <= passThroughTokenBudget
+            ) {
+              const toolRes = applyDynamicTools({
+                repository,
+                namespace: route.namespace,
+                sessionId,
+                payload,
+                format: "anthropic",
+                forwardedMessages: nonSystemMsgs,
+                normalized,
+                bypassTools,
+                dynamicToolsConfig,
+                diagHeaders,
+              });
+              let extraNoticeTokens = 0;
+              if (toolRes.modified) {
+                extraNoticeTokens = estimateTokens(toolRes.hiddenGroupsNotice);
+                outboundBody = Buffer.from(
+                  JSON.stringify({
+                    ...payload,
+                    system: injectContextIntoAnthropicSystem(
+                      payload.system,
+                      toolRes.hiddenGroupsNotice,
+                    ),
+                  }),
+                  "utf8",
+                );
+              }
+              const totalOriginal = originalTokens + toolRes.toolsOriginalTokens;
+              const totalSent = originalTokens + toolRes.toolsSentTokens + extraNoticeTokens;
+              const saved = Math.max(0, totalOriginal - totalSent);
+              diagHeaders["x-stateful-mode"] = "passthrough-short";
+              diagHeaders["x-stateful-original-tokens-est"] = String(totalOriginal);
+              diagHeaders["x-stateful-sent-messages"] = String(nonSystemMsgs.length);
+              diagHeaders["x-stateful-sent-tokens-est"] = String(totalSent);
+              diagHeaders["x-stateful-saved-tokens-est"] = String(saved);
+              repository.recordProxyUsage({
+                namespace: route.namespace,
+                sessionId,
+                originalTokens: totalOriginal,
+                sentTokens: totalSent,
+              });
+            } else {
+              const cutIdx = findSafeAnthropicCutIndex(
+                nonSystemMsgs,
+                normalized,
+                recentMessages,
+                recentTokenBudget,
+              );
+
+              if (cutIdx <= 0) {
+                const toolRes = applyDynamicTools({
+                  repository,
+                  namespace: route.namespace,
+                  sessionId,
+                  payload,
+                  format: "anthropic",
+                  forwardedMessages: nonSystemMsgs,
+                  normalized,
+                  bypassTools,
+                  dynamicToolsConfig,
+                  diagHeaders,
+                });
+                let extraNoticeTokens = 0;
+                if (toolRes.modified) {
+                  extraNoticeTokens = estimateTokens(toolRes.hiddenGroupsNotice);
+                  outboundBody = Buffer.from(
+                    JSON.stringify({
+                      ...payload,
+                      system: injectContextIntoAnthropicSystem(
+                        payload.system,
+                        toolRes.hiddenGroupsNotice,
+                      ),
+                    }),
+                    "utf8",
+                  );
+                }
+                const totalOriginal = originalTokens + toolRes.toolsOriginalTokens;
+                const totalSent = originalTokens + toolRes.toolsSentTokens + extraNoticeTokens;
+                const saved = Math.max(0, totalOriginal - totalSent);
+                diagHeaders["x-stateful-mode"] = "passthrough-boundary";
+                diagHeaders["x-stateful-original-tokens-est"] = String(totalOriginal);
+                diagHeaders["x-stateful-sent-messages"] = String(nonSystemMsgs.length);
+                diagHeaders["x-stateful-sent-tokens-est"] = String(totalSent);
+                diagHeaders["x-stateful-saved-tokens-est"] = String(saved);
+                repository.recordProxyUsage({
+                  namespace: route.namespace,
+                  sessionId,
+                  originalTokens: totalOriginal,
+                  sentTokens: totalSent,
+                });
+              } else {
+                let state = repository.getSessionState(route.namespace, sessionId);
+                const lastCompactedSeq = state?.lastCompactedSeq ?? -1;
+                if (cutIdx - 1 > lastCompactedSeq) {
+                  const newlyEvicted: Array<{
+                    seq: number;
+                    role: string;
+                    contentText: string;
+                  }> = [];
+                  for (let seq = lastCompactedSeq + 1; seq < cutIdx; seq += 1) {
+                    newlyEvicted.push({
+                      seq,
+                      role: normalized[seq].role,
+                      contentText: normalized[seq].contentText,
+                    });
+                  }
+                  const updatedSummary = compactEvictedTurns(
+                    state?.summary ?? "",
+                    newlyEvicted,
+                    maxSummaryChars,
+                  );
+                  state = repository.upsertSessionSummary({
+                    namespace: route.namespace,
+                    sessionId,
+                    summary: updatedSummary,
+                    lastCompactedSeq: cutIdx - 1,
+                  });
+                  if (summaryModel) {
+                    scheduleBackgroundSummaryRefinement({
+                      repository,
+                      upstreamBase,
+                      headers: forwardHeaders,
+                      summaryModel: summaryModel,
+                      namespace: route.namespace,
+                      sessionId,
+                      currentSummary: state?.summary ?? "",
+                      lastCompactedSeq: cutIdx - 1,
+                      evicted: newlyEvicted,
+                      maxSummaryChars,
+                    });
+                  }
+                }
+
+                const activeUser = findActiveUserRequest(normalized);
+                const query = buildRetrievalQuery(normalized, activeUser);
+                const pack = repository.buildContextPack({
+                  namespace: route.namespace,
+                  sessionId,
+                  query,
+                  maxTokens: contextTokenBudget,
+                  excludeTurnSeqFrom: cutIdx,
+                });
+
+                const recentSlice = capOldAnthropicToolOutputs(
+                  nonSystemMsgs.slice(cutIdx),
+                  maxOldToolChars,
+                );
+                const activeEvicted = activeUser !== null && activeUser.index < cutIdx;
+                const contextText = activeEvicted
+                  ? appendActiveRequestToContext(pack.text, activeUser.text)
+                  : pack.text;
+                const toolRes = applyDynamicTools({
+                  repository,
+                  namespace: route.namespace,
+                  sessionId,
+                  existingState: state,
+                  payload,
+                  format: "anthropic",
+                  forwardedMessages: recentSlice,
+                  normalized,
+                  bypassTools,
+                  dynamicToolsConfig,
+                  diagHeaders,
+                });
+                const loopWarning = detectToolLoopWarning(recentSlice, "anthropic");
+                const finalContextText = joinContextSections(
+                  contextText,
+                  toolRes.hiddenGroupsNotice,
+                  loopWarning,
+                );
+                const rewrittenPayload = {
+                  ...payload,
+                  system: injectContextIntoAnthropicSystem(payload.system, finalContextText),
+                  messages: recentSlice,
+                };
+                outboundBody = Buffer.from(JSON.stringify(rewrittenPayload), "utf8");
+
+                const recentTokens = recentSlice.reduce(
+                  (sum, msg) => sum + estimateTokens(extractAnthropicMessageText(msg)),
+                  0,
+                );
+                const totalOriginal = originalTokens + toolRes.toolsOriginalTokens;
+                const sentTokens =
+                  estimateTokens(finalContextText) + recentTokens + toolRes.toolsSentTokens;
+                const savedTokens = Math.max(0, totalOriginal - sentTokens);
+
+                diagHeaders["x-stateful-mode"] = "compacted";
+                diagHeaders["x-stateful-original-tokens-est"] = String(totalOriginal);
+                diagHeaders["x-stateful-sent-messages"] = String(recentSlice.length);
+                diagHeaders["x-stateful-sent-tokens-est"] = String(sentTokens);
+                diagHeaders["x-stateful-saved-tokens-est"] = String(savedTokens);
+
+                repository.recordProxyUsage({
+                  namespace: route.namespace,
+                  sessionId,
+                  originalTokens: totalOriginal,
+                  sentTokens,
+                });
+              }
+            }
+          } else if (isOpenAIResponses && Array.isArray(payload.input)) {
+            const msgItems = payload.input.filter(
+              (item: any) =>
+                item &&
+                typeof item === "object" &&
+                typeof item.role === "string" &&
+                (item.role === "user" || item.role === "assistant"),
+            );
+            if (msgItems.length === payload.input.length && msgItems.length > 0) {
+              const normalized = normalizeOpenAIMessages(msgItems);
+              const sessionId = deriveSessionId(
+                route.namespace,
+                normalized,
+                route.sessionId,
+              );
+              diagHeaders["x-stateful-session"] = sessionId;
+              repository.syncSessionTurns({
+                namespace: route.namespace,
+                sessionId,
+                messages: normalized,
+              });
+
+              const originalTokens = normalized.reduce((sum, m) => sum + m.tokenEst, 0);
+              const cutIdx =
+                msgItems.length > recentMessages &&
+                originalTokens > passThroughTokenBudget
+                  ? Math.max(0, msgItems.length - recentMessages)
+                  : 0;
+              if (cutIdx > 0) {
+                let state = repository.getSessionState(route.namespace, sessionId);
+                const lastCompactedSeq = state?.lastCompactedSeq ?? -1;
+                if (cutIdx - 1 > lastCompactedSeq) {
+                  const newlyEvicted = [];
+                  for (let seq = lastCompactedSeq + 1; seq < cutIdx; seq += 1) {
+                    newlyEvicted.push({
+                      seq,
+                      role: normalized[seq].role,
+                      contentText: normalized[seq].contentText,
+                    });
+                  }
+                  const updatedSummary = compactEvictedTurns(
+                    state?.summary ?? "",
+                    newlyEvicted,
+                    maxSummaryChars,
+                  );
+                  state = repository.upsertSessionSummary({
+                    namespace: route.namespace,
+                    sessionId,
+                    summary: updatedSummary,
+                    lastCompactedSeq: cutIdx - 1,
+                  });
+                  if (summaryModel) {
+                    scheduleBackgroundSummaryRefinement({
+                      repository,
+                      upstreamBase,
+                      headers: forwardHeaders,
+                      summaryModel: summaryModel,
+                      namespace: route.namespace,
+                      sessionId,
+                      currentSummary: state?.summary ?? "",
+                      lastCompactedSeq: cutIdx - 1,
+                      evicted: newlyEvicted,
+                      maxSummaryChars,
+                    });
+                  }
+                }
+                const activeUser = findActiveUserRequest(normalized);
+                const query = buildRetrievalQuery(normalized, activeUser);
+                const pack = repository.buildContextPack({
+                  namespace: route.namespace,
+                  sessionId,
+                  query,
+                  maxTokens: contextTokenBudget,
+                  excludeTurnSeqFrom: cutIdx,
+                });
+                const recentSlice = msgItems.slice(cutIdx);
+                const activeEvicted = activeUser !== null && activeUser.index < cutIdx;
+                const contextText = activeEvicted
+                  ? appendActiveRequestToContext(pack.text, activeUser.text)
+                  : pack.text;
+                const pinnedUserMsg =
+                  activeEvicted &&
+                  recentSlice.length > 0 &&
+                  String(recentSlice[0]?.role) !== "user"
+                    ? {
+                        role: "user",
+                        content: `[Active User Request]\n${truncateHeadTail(activeUser.text, 2200)}`,
+                      }
+                    : null;
+                const forwardedRecent = pinnedUserMsg
+                  ? [pinnedUserMsg, ...recentSlice]
+                  : recentSlice;
+                const toolRes = applyDynamicTools({
+                  repository,
+                  namespace: route.namespace,
+                  sessionId,
+                  existingState: state,
+                  payload,
+                  format: "openai-responses",
+                  forwardedMessages: forwardedRecent,
+                  normalized,
+                  bypassTools,
+                  dynamicToolsConfig,
+                  diagHeaders,
+                });
+                const loopWarning = detectToolLoopWarning(recentSlice, "openai-responses");
+                const finalContextText = joinContextSections(
+                  contextText,
+                  toolRes.hiddenGroupsNotice,
+                  loopWarning,
+                );
+                const nextInstructions = payload.instructions
+                  ? `${String(payload.instructions)}\n\n---\n${finalContextText}`
+                  : finalContextText;
+                outboundBody = Buffer.from(
+                  JSON.stringify({
+                    ...payload,
+                    instructions: nextInstructions,
+                    input: forwardedRecent,
+                  }),
+                  "utf8",
+                );
+                const recentTokens =
+                  normalized
+                    .slice(cutIdx)
+                    .reduce((sum, m) => sum + m.tokenEst, 0) +
+                  (pinnedUserMsg ? estimateTokens(pinnedUserMsg.content) : 0);
+                const totalOriginal = originalTokens + toolRes.toolsOriginalTokens;
+                const sentTokens =
+                  estimateTokens(finalContextText) + recentTokens + toolRes.toolsSentTokens;
+                diagHeaders["x-stateful-mode"] = "compacted";
+                diagHeaders["x-stateful-original-tokens-est"] = String(totalOriginal);
+                diagHeaders["x-stateful-sent-tokens-est"] = String(sentTokens);
+                diagHeaders["x-stateful-saved-tokens-est"] = String(
+                  Math.max(0, totalOriginal - sentTokens),
+                );
+                repository.recordProxyUsage({
+                  namespace: route.namespace,
+                  sessionId,
+                  originalTokens: totalOriginal,
+                  sentTokens,
+                });
+              } else {
+                const toolRes = applyDynamicTools({
+                  repository,
+                  namespace: route.namespace,
+                  sessionId,
+                  payload,
+                  format: "openai-responses",
+                  forwardedMessages: msgItems,
+                  normalized,
+                  bypassTools,
+                  dynamicToolsConfig,
+                  diagHeaders,
+                });
+                let extraNoticeTokens = 0;
+                if (toolRes.modified) {
+                  extraNoticeTokens = estimateTokens(toolRes.hiddenGroupsNotice);
+                  const nextInstructions = payload.instructions
+                    ? `${String(payload.instructions)}\n\n---\n${toolRes.hiddenGroupsNotice}`
+                    : toolRes.hiddenGroupsNotice;
+                  outboundBody = Buffer.from(
+                    JSON.stringify({
+                      ...payload,
+                      instructions: nextInstructions,
+                    }),
+                    "utf8",
+                  );
+                }
+                const totalOriginal = originalTokens + toolRes.toolsOriginalTokens;
+                const totalSent = originalTokens + toolRes.toolsSentTokens + extraNoticeTokens;
+                diagHeaders["x-stateful-mode"] = "passthrough-short";
+                diagHeaders["x-stateful-original-tokens-est"] = String(totalOriginal);
+                diagHeaders["x-stateful-sent-tokens-est"] = String(totalSent);
+                diagHeaders["x-stateful-saved-tokens-est"] = String(
+                  Math.max(0, totalOriginal - totalSent),
+                );
+                repository.recordProxyUsage({
+                  namespace: route.namespace,
+                  sessionId,
+                  originalTokens: totalOriginal,
+                  sentTokens: totalSent,
+                });
+              }
+            }
+          }
+        }
+      }
+
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
+      req.on("close", () => {
+        if (!res.writableEnded) controller.abort();
+      });
+
+      try {
+        const upstreamRes = await fetch(targetUrl, {
+          method,
+          headers: forwardHeaders,
+          body: outboundBody ? new Uint8Array(outboundBody) : undefined,
+          signal: controller.signal,
+        });
+        await forwardAndPipeResponse(upstreamRes, res, diagHeaders);
+      } finally {
+        clearTimeout(timer);
+      }
+    } catch (error) {
+      if (!res.headersSent) {
+        res.writeHead(502, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            error: {
+              message:
+                error instanceof Error
+                  ? `Stateful Context Proxy error: ${error.message}`
+                  : "Stateful Context Proxy error",
+              type: "proxy_error",
+            },
+          }),
+        );
+      } else if (!res.writableEnded) {
+        res.end();
+      }
+    }
+  });
+
+  return {
+    server,
+    close: () =>
+      new Promise<void>((resolve, reject) => {
+        if (maintenanceTimer) clearInterval(maintenanceTimer);
+        server.close((err) => (err ? reject(err) : resolve()));
+      }),
+  };
+}
