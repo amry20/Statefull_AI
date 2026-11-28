@@ -328,6 +328,7 @@ export function renderDashboardHtml(): string {
       <button class="tab" data-tab="memories">Memories</button>
       <button class="tab" data-tab="tasks">Tasks & Checkpoints</button>
       <button class="tab" data-tab="turns">Turn Search</button>
+      <button class="tab" data-tab="logs">Request Logs</button>
       <button class="tab" data-tab="settings">Settings</button>
     </div>
 
@@ -363,6 +364,10 @@ export function renderDashboardHtml(): string {
         <button id="turnSearchBtn" class="primary">Search Turns</button>
       </div>
       <div id="turnsList"></div>
+    </section>
+
+    <section id="tab-logs" class="panel hidden">
+      <div id="logsList"></div>
     </section>
 
     <section id="tab-settings" class="panel hidden">
@@ -401,6 +406,21 @@ export function renderDashboardHtml(): string {
             <input id="cfgContextBudget" type="number" min="300" max="8000" step="100" value="1800" title="Context token budget" />
           </div>
           <span class="hint">Left: Recent Messages (default 8). Right: Context Token Budget (default 1800).</span>
+        </div>
+        <div class="field">
+          <label for="cfgEmbeddingModel">Embedding Model (Semantic Recall)</label>
+          <input id="cfgEmbeddingModel" type="text" placeholder="Optional, e.g. text-embedding-3-small (empty = FTS5 only)" />
+          <span class="hint">Uses upstream /v1/embeddings when set; falls back cleanly to FTS5 if unavailable.</span>
+        </div>
+        <div class="field">
+          <label for="cfgAutoExtractMemories">Auto-Extract Memories</label>
+          <div class="field-row">
+            <label class="toggle" style="color: var(--text); font-size: 13px;">
+              <input type="checkbox" id="cfgAutoExtractMemories" checked />
+              Extract facts/decisions during LLM Summary
+            </label>
+          </div>
+          <span class="hint">Requires Summary Model. Stores durable facts automatically per namespace.</span>
         </div>
       </div>
       <div class="field-row">
@@ -522,12 +542,13 @@ export function renderDashboardHtml(): string {
       // Aggregate KPIs
       const sessions = data.sessions || [];
       const nsStats = (data.stats && data.stats.stats) || [];
-      let reqs = 0, orig = 0, sent = 0, saved = 0;
+      let reqs = 0, orig = 0, sent = 0, saved = 0, toolsSaved = 0;
       for (const s of sessions) {
         reqs += Number(s.requestsTotal || 0);
         orig += Number(s.originalTokensTotal || 0);
         sent += Number(s.sentTokensTotal || 0);
         saved += Number(s.savedTokensTotal || 0);
+        toolsSaved += Number(s.toolsSavedTokensTotal || 0);
       }
 
       let memTotal = 0, taskTotal = 0, cpTotal = 0, turnTotal = 0;
@@ -540,7 +561,7 @@ export function renderDashboardHtml(): string {
 
       document.getElementById("kpiSaved").textContent = fmtNum(saved);
       document.getElementById("kpiSavedDetail").textContent =
-        "sent " + fmtNum(sent) + " / orig " + fmtNum(orig) + " (" + fmtPct(saved, orig) + " saved)";
+        "sent " + fmtNum(sent) + " / orig " + fmtNum(orig) + " (" + fmtPct(saved, orig) + " | tools " + fmtNum(toolsSaved) + ")";
 
       document.getElementById("kpiReqs").textContent = fmtNum(reqs);
       document.getElementById("kpiReqsDetail").textContent =
@@ -561,7 +582,7 @@ export function renderDashboardHtml(): string {
       document.getElementById("kpiConfig").textContent =
         cfg.dynamicTools ? "DynTools ON (max " + cfg.maxTools + ")" : "DynTools OFF";
       document.getElementById("kpiConfigDetail").textContent =
-        "recent=" + cfg.recentMessages + " | ctx=" + cfg.contextTokenBudget + "t | summary=" + (cfg.summaryModel || "heuristic");
+        "recent=" + cfg.recentMessages + " | ctx=" + cfg.contextTokenBudget + "t | summary=" + (cfg.summaryModel || "heuristic") + (cfg.embeddingModel ? " | emb=" + cfg.embeddingModel : "");
 
       if (!state.configHydrated) {
         hydrateSettingsForm(cfg);
@@ -571,6 +592,7 @@ export function renderDashboardHtml(): string {
       renderSessions(sessions);
       renderMemories(data.memories || []);
       renderTasksAndCheckpoints(data.tasks || [], data.checkpoints || []);
+      renderRequestLogs(data.recentLogs || []);
     }
 
     function renderSessions(sessions) {
@@ -608,7 +630,7 @@ export function renderDashboardHtml(): string {
           "<td>" + fmtNum(s.originalTokensTotal) + "</td>" +
           "<td>" + fmtNum(s.sentTokensTotal) + "</td>" +
           '<td><span class="pill green">' + fmtNum(s.savedTokensTotal) + " (" + fmtPct(s.savedTokensTotal, s.originalTokensTotal) + ")</span></td>" +
-          "<td>" + toolsCount + " sticky</td>" +
+          "<td>" + toolsCount + " sticky" + (Number(s.toolsSavedTokensTotal || 0) > 0 ? '<br><span class="hint">' + fmtNum(s.toolsSavedTokensTotal) + "t saved</span>" : "") + "</td>" +
           '<td class="mono">' + esc(fmtTime(s.updatedAt)) + "</td>" +
           "</tr>";
       }
@@ -722,11 +744,41 @@ export function renderDashboardHtml(): string {
       box.innerHTML = html;
     }
 
+    function renderRequestLogs(logs) {
+      const box = document.getElementById("logsList");
+      if (!logs || logs.length === 0) {
+        box.innerHTML = '<div class="empty">No recent proxy requests recorded yet.</div>';
+        return;
+      }
+      let html = "<table><thead><tr>" +
+        "<th>Time</th><th>Mode</th><th>Endpoint</th><th>Model</th><th>Namespace / Session</th><th>Tokens</th><th>Tools</th>" +
+        "</tr></thead><tbody>";
+      for (const l of logs) {
+        const modeClass = String(l.mode || "").includes("compacted") ? "green" : "";
+        const toolsCol = l.toolsOriginal > 0
+          ? l.toolsSent + "/" + l.toolsOriginal + " (-" + fmtNum(l.toolsSavedTokens) + "t)"
+          : "-";
+        html += "<tr>" +
+          '<td class="mono">' + esc(fmtTime(l.createdAt)) + "</td>" +
+          '<td><span class="pill ' + modeClass + '">' + esc(l.mode) + "</span></td>" +
+          '<td class="mono">' + esc(l.endpoint) + "</td>" +
+          '<td class="mono">' + esc(l.model || "-") + "</td>" +
+          '<td class="mono">' + esc(l.namespace) + " / " + esc(l.sessionId) + "</td>" +
+          "<td>" + fmtNum(l.sentTokens) + " / " + fmtNum(l.originalTokens) + ' <span class="pill green">-' + fmtNum(l.savedTokens) + "t</span></td>" +
+          '<td class="mono">' + esc(toolsCol) + "</td>" +
+          "</tr>";
+      }
+      html += "</tbody></table>";
+      box.innerHTML = html;
+    }
+
     function hydrateSettingsForm(cfg) {
       const modelVal = cfg.summaryModel || "";
       document.getElementById("cfgSummaryModelCustom").value = modelVal;
       syncSelectToModel(modelVal);
       document.getElementById("cfgDynamicTools").checked = cfg.dynamicTools !== false;
+      document.getElementById("cfgAutoExtractMemories").checked = cfg.autoExtractMemories !== false;
+      document.getElementById("cfgEmbeddingModel").value = cfg.embeddingModel || "";
       if (cfg.maxTools) document.getElementById("cfgMaxTools").value = String(cfg.maxTools);
       if (cfg.recentMessages) document.getElementById("cfgRecentMessages").value = String(cfg.recentMessages);
       if (cfg.contextTokenBudget) document.getElementById("cfgContextBudget").value = String(cfg.contextTokenBudget);
@@ -769,8 +821,11 @@ export function renderDashboardHtml(): string {
       const saveStatus = document.getElementById("saveStatus");
       saveStatus.textContent = "Saving...";
       const summaryRaw = document.getElementById("cfgSummaryModelCustom").value.trim();
+      const embRaw = document.getElementById("cfgEmbeddingModel").value.trim();
       const payload = {
         summaryModel: summaryRaw || null,
+        autoExtractMemories: document.getElementById("cfgAutoExtractMemories").checked,
+        embeddingModel: embRaw || null,
         dynamicTools: document.getElementById("cfgDynamicTools").checked,
         maxTools: Number.parseInt(document.getElementById("cfgMaxTools").value, 10) || 32,
         recentMessages: Number.parseInt(document.getElementById("cfgRecentMessages").value, 10) || 6,
@@ -819,7 +874,7 @@ export function renderDashboardHtml(): string {
         const target = btn.getAttribute("data-tab");
         state.activeTab = target;
         document.querySelectorAll(".tab").forEach((b) => b.classList.toggle("active", b === btn));
-        ["sessions", "memories", "tasks", "turns", "settings"].forEach((id) => {
+        ["sessions", "memories", "tasks", "turns", "logs", "settings"].forEach((id) => {
           document.getElementById("tab-" + id).classList.toggle("hidden", id !== target);
         });
         if (target === "turns") void loadTurns();

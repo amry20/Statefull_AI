@@ -31,11 +31,15 @@ BYOK Client (Cline / Roo / Continue / OpenCode)
 - `STATEFUL_PROXY_UPSTREAM_KEY` (optional fallback API key if client omits auth header)
 - `STATEFUL_MCP_DB` (default `data/stateful-ai.db`)
 - `STATEFUL_PROXY_NAMESPACE` (default `default`)
-- `STATEFUL_PROXY_RECENT_MESSAGES` (default `6`)
-- `STATEFUL_PROXY_RECENT_TOKENS` (default `2400`)
-- `STATEFUL_PROXY_PASSTHROUGH_TOKENS` (default `3200`)
+- `STATEFUL_PROXY_RECENT_MESSAGES` (default `8`)
+- `STATEFUL_PROXY_RECENT_TOKENS` (default `4200`)
+- `STATEFUL_PROXY_PASSTHROUGH_TOKENS` (default `4800`)
 - `STATEFUL_PROXY_CONTEXT_TOKENS` (default `1800`)
 - `STATEFUL_PROXY_SUMMARY_MODEL` (optional background summary refiner model ID on 9router)
+- `STATEFUL_PROXY_AUTO_EXTRACT_MEMORIES` (default `true`, automatically saves durable facts/decisions emitted during background summary refinement)
+- `STATEFUL_PROXY_EMBEDDING_MODEL` (optional `/v1/embeddings` model ID for semantic memory recall + background backfill; falls back cleanly to FTS5 if unset/unavailable)
+
+See `.env.example` for all supported variables and `scripts/raspi-update.sh` for single-command Raspberry Pi updates.
 
 ## BYOK Client Setup (with 9router upstream)
 
@@ -50,8 +54,9 @@ BYOK Client (Cline / Roo / Continue / OpenCode)
   - OpenAI Base URL: `http://127.0.0.1:4310/ns/<project>/v1`
   - Anthropic Base URL: `http://127.0.0.1:4310/ns/<project>`
   - Or pass header `x-stateful-namespace: <project>`
-- **Diagnostics**:
-  - `GET http://127.0.0.1:4310/ui` (or `/`) — local Web Dashboard UI (stats, sessions, sticky tools, memories, tasks, checkpoints, turn search, live Settings & Summary Model picker)
+- **Diagnostics & Remote MCP**:
+  - `GET http://127.0.0.1:4310/ui` (or `/`) — local Web Dashboard UI (stats, sessions, sticky tools & tool token savings, request timeline logs, memories, tasks, checkpoints, turn search, live Settings for Summary/Embedding models & Auto-Extract)
+  - `POST http://127.0.0.1:4310/mcp` (or `/ns/<project>/mcp`) — Stateless Remote MCP over Streamable HTTP exposing all 14 stateful tools
   - `GET http://127.0.0.1:4310/health`
   - `GET http://127.0.0.1:4310/stateful/stats`
   - `GET http://127.0.0.1:4310/stateful/overview`

@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import http from "node:http";
 import test from "node:test";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { MemoryRepository } from "../src/memory.js";
 import {
   buildUpstreamUrl,
@@ -1294,6 +1296,169 @@ test("Dynamic tools ignore assistant/summary chatter and decay idle tools after 
   } finally {
     await proxy.close();
     await closeServer(mock9Router);
+    repo.close();
+  }
+});
+
+test("auto-extracts memories from LLM summary, supports semantic embeddings & logs, and exposes /mcp HTTP", async () => {
+  const capturedChatBodies: any[] = [];
+  let embeddingCalls = 0;
+
+  const mockUpstream = http.createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (c) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
+    req.on("end", () => {
+      const parsed = chunks.length > 0 ? JSON.parse(Buffer.concat(chunks).toString("utf8")) : {};
+      if (req.url === "/v1/embeddings") {
+        embeddingCalls += 1;
+        const inputText = String(parsed.input || "").toLowerCase();
+        // Give matching orthogonal vectors for "ringbuffer" / "circular" concept
+        const vec =
+          inputText.includes("ringbuffer") || inputText.includes("antigravity")
+            ? [1, 0, 0]
+            : [0, 1, 0];
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ data: [{ embedding: vec, index: 0 }] }));
+        return;
+      }
+
+      if (parsed.model === "summary-mini") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content:
+                    'Summary: Investigated sensor DMA framing.\n\n<memories>[{"type":"decision","key":"dma-ringbuffer","content":"DMA circular ringbuffer uses 4KB pages to prevent overrun","tags":["dma"]}]</memories>',
+                },
+                finish_reason: "stop",
+              },
+            ],
+          }),
+        );
+        return;
+      }
+
+      capturedChatBodies.push(parsed);
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          id: "chat-auto-1",
+          choices: [{ message: { role: "assistant", content: "OK" }, finish_reason: "stop" }],
+        }),
+      );
+    });
+  });
+
+  const upstreamPort = await startServer(mockUpstream);
+  const repo = new MemoryRepository(":memory:");
+  // Pre-seed a memory with zero overlapping words with "Antigravity concept" query
+  repo.remember({
+    namespace: "feat-ns",
+    key: "seed-dma",
+    type: "fact",
+    content: "Hardware ringbuffer allocates contiguous memory pages",
+    tags: ["dma"],
+  });
+
+  const proxy = createStatefulProxyServer(repo, {
+    upstream: `http://127.0.0.1:${upstreamPort}/v1`,
+    summaryModel: "summary-mini",
+    autoExtractMemories: true,
+    embeddingModel: "emb-small",
+    recentMessages: 3,
+    recentTokenBudget: 200,
+    passThroughTokenBudget: 120,
+    contextTokenBudget: 1200,
+    dynamicTools: false,
+  });
+  const proxyPort = await startServer(proxy.server);
+
+  try {
+    // 1. Trigger Remote MCP over Streamable HTTP (/mcp)
+    const mcpClient = new Client({ name: "remote-test", version: "1.0.0" });
+    const mcpTransport = new StreamableHTTPClientTransport(
+      new URL(`http://127.0.0.1:${proxyPort}/mcp`),
+    );
+    await mcpClient.connect(mcpTransport);
+    const listed = await mcpClient.listTools();
+    assert.equal(listed.tools.length, 14);
+    const rememberRes = await mcpClient.callTool({
+      name: "memory_remember",
+      arguments: {
+        namespace: "mcp-remote",
+        key: "remote-k",
+        type: "fact",
+        content: "Stored via Remote /mcp HTTP endpoint",
+      },
+    });
+    assert.equal(Boolean(rememberRes.isError), false);
+    assert.equal(repo.getByKey("mcp-remote", "remote-k")?.content, "Stored via Remote /mcp HTTP endpoint");
+    await mcpTransport.close();
+
+    // Wait briefly for initial embedding backfill of seed-dma
+    for (let i = 0; i < 20; i++) {
+      if (repo.listMemoriesMissingEmbedding(10).length === 0) break;
+      await new Promise((r) => setTimeout(r, 40));
+    }
+    assert.ok(embeddingCalls >= 1);
+
+    // 2. Send long chat request so proxy compacts & injects semantic hit + triggers LLM summary w/ <memories>
+    const filler = "verbose hardware frame telemetry dump ".repeat(12);
+    const chatRes = await fetch(`http://127.0.0.1:${proxyPort}/ns/feat-ns/s/sess-f/v1/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        model: "main-chat",
+        messages: [
+          { role: "system", content: "Base system prompt" },
+          { role: "user", content: `${filler} step 1` },
+          { role: "assistant", content: `${filler} ack 1` },
+          { role: "user", content: `${filler} step 2` },
+          { role: "assistant", content: `${filler} ack 2` },
+          { role: "user", content: `${filler} step 3` },
+          { role: "assistant", content: `${filler} ack 3` },
+          { role: "user", content: "jelaskan konsep antigravity untuk buffer kita" },
+        ],
+      }),
+    });
+    assert.equal(chatRes.status, 200);
+    assert.equal(chatRes.headers.get("x-stateful-mode"), "compacted");
+
+    // Semantic embedding hit ("Hardware ringbuffer...") must appear even without keyword overlap
+    assert.equal(capturedChatBodies.length, 1);
+    const sysText = String(capturedChatBodies[0].messages[0].content || "");
+    assert.match(sysText, /Hardware ringbuffer allocates contiguous memory pages/);
+
+    // 3. Wait for background summary refinement + auto-extract
+    for (let i = 0; i < 25; i++) {
+      if (repo.getByKey("feat-ns", "dma-ringbuffer")) break;
+      await new Promise((r) => setTimeout(r, 40));
+    }
+    const autoMem = repo.getByKey("feat-ns", "dma-ringbuffer");
+    assert.ok(autoMem);
+    assert.equal(autoMem.type, "decision");
+    assert.match(autoMem.content, /4KB pages/);
+
+    const st = repo.getSessionState("feat-ns", "sess-f")!;
+    assert.match(st.summary, /Investigated sensor DMA framing/);
+    assert.doesNotMatch(st.summary, /<memories>/);
+
+    // 4. Verify /stateful/overview returns recentLogs & UI HTML contains logs tab & config inputs
+    const ovRes = await fetch(`http://127.0.0.1:${proxyPort}/stateful/overview?namespace=feat-ns`);
+    const ov = (await ovRes.json()) as any;
+    assert.ok(Array.isArray(ov.recentLogs) && ov.recentLogs.length >= 1);
+    assert.equal(ov.recentLogs[0].mode, "compacted");
+    assert.equal(ov.recentLogs[0].model, "main-chat");
+
+    const uiHtml = await (await fetch(`http://127.0.0.1:${proxyPort}/ui`)).text();
+    assert.match(uiHtml, /Request Logs/);
+    assert.match(uiHtml, /cfgEmbeddingModel/);
+    assert.match(uiHtml, /cfgAutoExtractMemories/);
+  } finally {
+    await proxy.close();
+    await closeServer(mockUpstream);
     repo.close();
   }
 });

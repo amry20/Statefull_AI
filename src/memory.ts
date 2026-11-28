@@ -101,7 +101,24 @@ export interface SessionStateRecord {
   originalTokensTotal: number;
   sentTokensTotal: number;
   savedTokensTotal: number;
+  toolsSavedTokensTotal: number;
   updatedAt: string;
+}
+
+export interface RequestLogRecord {
+  id: number;
+  namespace: string;
+  sessionId: string;
+  endpoint: string;
+  mode: string;
+  model: string;
+  originalTokens: number;
+  sentTokens: number;
+  savedTokens: number;
+  toolsOriginal: number;
+  toolsSent: number;
+  toolsSavedTokens: number;
+  createdAt: string;
 }
 
 export interface ProxyRuntimeOverrides {
@@ -110,6 +127,8 @@ export interface ProxyRuntimeOverrides {
   maxTools?: number;
   recentMessages?: number;
   contextTokenBudget?: number;
+  autoExtractMemories?: boolean;
+  embeddingModel?: string | null;
 }
 
 export interface RetentionOptions {
@@ -563,6 +582,48 @@ export class MemoryRepository {
         `);
       });
     }
+
+    if (currentVersion < 8) {
+      this.withTransaction(() => {
+        const sessionCols = this.db
+          .prepare("PRAGMA table_info(session_states)")
+          .all() as Array<{ name: string }>;
+        if (!sessionCols.some((col) => col.name === "tools_saved_tokens_total")) {
+          this.db.exec(
+            "ALTER TABLE session_states ADD COLUMN tools_saved_tokens_total INTEGER NOT NULL DEFAULT 0;",
+          );
+        }
+
+        const memoryCols = this.db
+          .prepare("PRAGMA table_info(memories)")
+          .all() as Array<{ name: string }>;
+        if (!memoryCols.some((col) => col.name === "embedding")) {
+          this.db.exec("ALTER TABLE memories ADD COLUMN embedding TEXT;");
+        }
+
+        this.db.exec(`
+          CREATE TABLE IF NOT EXISTS request_logs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            namespace TEXT NOT NULL,
+            session_id TEXT NOT NULL,
+            endpoint TEXT NOT NULL,
+            mode TEXT NOT NULL,
+            model TEXT NOT NULL DEFAULT '',
+            original_tokens INTEGER NOT NULL DEFAULT 0,
+            sent_tokens INTEGER NOT NULL DEFAULT 0,
+            saved_tokens INTEGER NOT NULL DEFAULT 0,
+            tools_original INTEGER NOT NULL DEFAULT 0,
+            tools_sent INTEGER NOT NULL DEFAULT 0,
+            tools_saved_tokens INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL
+          );
+          CREATE INDEX IF NOT EXISTS idx_request_logs_ns_id
+            ON request_logs(namespace, id DESC);
+          INSERT OR IGNORE INTO schema_migrations(version, applied_at)
+          VALUES (8, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'));
+        `);
+      });
+    }
   }
 
   private withTransaction<T>(fn: () => T): T {
@@ -599,10 +660,11 @@ export class MemoryRepository {
     if (cleanKey) {
       const existing = this.getByKey(input.namespace, cleanKey);
       if (existing) {
+        const contentChanged = existing.content !== input.content;
         this.db
           .prepare(`
             UPDATE memories
-            SET type = ?, content = ?, tags = ?, confidence = ?, source = ?, updated_at = ?
+            SET type = ?, content = ?, tags = ?, confidence = ?, source = ?, updated_at = ?${contentChanged ? ", embedding = NULL" : ""}
             WHERE id = ? AND namespace = ?
           `)
           .run(
@@ -747,17 +809,19 @@ export class MemoryRepository {
     const now = new Date().toISOString();
     const nextKey =
       input.key === undefined ? existing.key : input.key?.trim() || null;
+    const nextContent = input.content ?? existing.content;
+    const contentChanged = nextContent !== existing.content;
 
     this.db
       .prepare(`
         UPDATE memories
-        SET key = ?, type = ?, content = ?, tags = ?, confidence = ?, updated_at = ?
+        SET key = ?, type = ?, content = ?, tags = ?, confidence = ?, updated_at = ?${contentChanged ? ", embedding = NULL" : ""}
         WHERE id = ? AND namespace = ?
       `)
       .run(
         nextKey,
         input.type ?? existing.type,
-        input.content ?? existing.content,
+        nextContent,
         JSON.stringify(
           input.tags !== undefined ? normalizeStringList(input.tags) : existing.tags,
         ),
@@ -768,6 +832,92 @@ export class MemoryRepository {
       );
 
     return this.getById(input.id, input.namespace);
+  }
+
+  setMemoryEmbedding(id: number, embedding: number[] | null): void {
+    const serialized =
+      embedding && embedding.length > 0 ? JSON.stringify(embedding) : null;
+    this.db
+      .prepare("UPDATE memories SET embedding = ? WHERE id = ?")
+      .run(serialized, id);
+  }
+
+  listMemoriesMissingEmbedding(
+    limit = 20,
+  ): Array<{ id: number; namespace: string; content: string; tags: string[] }> {
+    const safeLimit = Math.max(1, Math.min(limit, 100));
+    const rows = this.db
+      .prepare(`
+        SELECT id, namespace, content, tags
+        FROM memories
+        WHERE embedding IS NULL OR embedding = ''
+        ORDER BY updated_at DESC, id DESC
+        LIMIT ?
+      `)
+      .all(safeLimit) as Array<{
+      id: number;
+      namespace: string;
+      content: string;
+      tags: string;
+    }>;
+    return rows.map((row) => ({
+      id: Number(row.id),
+      namespace: row.namespace,
+      content: row.content,
+      tags: (() => {
+        try {
+          const parsed = JSON.parse(row.tags || "[]");
+          return Array.isArray(parsed)
+            ? parsed.filter((v): v is string => typeof v === "string")
+            : [];
+        } catch {
+          return [];
+        }
+      })(),
+    }));
+  }
+
+  semanticRecall(
+    namespace: string,
+    queryEmbedding: number[],
+    limit = 6,
+    minScore = 0.35,
+  ): MemoryRecord[] {
+    if (!Array.isArray(queryEmbedding) || queryEmbedding.length === 0) {
+      return [];
+    }
+    const safeLimit = Math.max(1, Math.min(limit, 20));
+    const rows = this.db
+      .prepare(`
+        SELECT * FROM memories
+        WHERE namespace = ? AND embedding IS NOT NULL AND embedding != ''
+        ORDER BY updated_at DESC, id DESC
+        LIMIT 250
+      `)
+      .all(namespace) as any[];
+
+    const scored: Array<{ row: any; score: number }> = [];
+    for (const row of rows) {
+      try {
+        const vec = JSON.parse(row.embedding);
+        if (!Array.isArray(vec) || vec.length !== queryEmbedding.length) {
+          continue;
+        }
+        const score = cosineSimilarity(queryEmbedding, vec);
+        if (score >= minScore) {
+          scored.push({ row, score });
+        }
+      } catch {
+        // Ignore malformed embedding JSON
+      }
+    }
+
+    scored.sort((a, b) => {
+      if (b.score !== a.score) return b.score - a.score;
+      return String(b.row.updated_at).localeCompare(String(a.row.updated_at));
+    });
+
+    return scored.slice(0, safeLimit).map((item) => this.mapMemoryRow(item.row));
   }
 
   forgetMemory(
@@ -1859,6 +2009,7 @@ export class MemoryRepository {
       maxSessionsPerNamespace: options?.maxSessionsPerNamespace,
       maxSessionAgeDays: options?.maxSessionAgeDays,
     });
+    this.pruneOldRequestLogs(300);
     const vacuumStats =
       options?.forceVacuum || options?.vacuumIfNeeded !== false
         ? this.compactDatabase({
@@ -1878,6 +2029,23 @@ export class MemoryRepository {
       ...vacuumStats,
       dbSizeBytes: metrics.dbSizeBytes,
     };
+  }
+
+  pruneOldRequestLogs(keepCount = 300): number {
+    const safeKeep = Math.max(0, Math.round(keepCount));
+    if (safeKeep === 0) {
+      const res = this.db.prepare("DELETE FROM request_logs").run();
+      return Number(res.changes);
+    }
+    const res = this.db
+      .prepare(`
+        DELETE FROM request_logs
+        WHERE id NOT IN (
+          SELECT id FROM request_logs ORDER BY id DESC LIMIT ?
+        )
+      `)
+      .run(safeKeep);
+    return Number(res.changes);
   }
 
   recordSummaryRefinementError(
@@ -1945,6 +2113,10 @@ export class MemoryRepository {
           out.recentMessages = parsed;
         } else if (row.key === "contextTokenBudget" && typeof parsed === "number" && Number.isFinite(parsed)) {
           out.contextTokenBudget = parsed;
+        } else if (row.key === "autoExtractMemories" && typeof parsed === "boolean") {
+          out.autoExtractMemories = parsed;
+        } else if (row.key === "embeddingModel") {
+          out.embeddingModel = typeof parsed === "string" && parsed.trim() ? parsed.trim() : null;
         }
       } catch {
         // Ignore corrupted row
@@ -1974,6 +2146,15 @@ export class MemoryRepository {
     if (patch.contextTokenBudget !== undefined) {
       entries.push(["contextTokenBudget", Math.max(300, Math.min(8000, Math.round(patch.contextTokenBudget)))]);
     }
+    if (patch.autoExtractMemories !== undefined) {
+      entries.push(["autoExtractMemories", Boolean(patch.autoExtractMemories)]);
+    }
+    if (patch.embeddingModel !== undefined) {
+      const cleanEmb = typeof patch.embeddingModel === "string" && patch.embeddingModel.trim()
+        ? patch.embeddingModel.trim()
+        : null;
+      entries.push(["embeddingModel", cleanEmb]);
+    }
 
     if (entries.length > 0) {
       this.withTransaction(() => {
@@ -1997,21 +2178,31 @@ export class MemoryRepository {
     sessionId: string;
     originalTokens: number;
     sentTokens: number;
+    toolsOriginal?: number;
+    toolsSent?: number;
+    toolsSavedTokens?: number;
+    endpoint?: string;
+    mode?: string;
+    model?: string;
   }): SessionStateRecord {
     const saved = Math.max(0, input.originalTokens - input.sentTokens);
+    const toolsSaved = Math.max(0, Math.round(input.toolsSavedTokens ?? 0));
+    const toolsOriginal = Math.max(0, Math.round(input.toolsOriginal ?? 0));
+    const toolsSent = Math.max(0, Math.round(input.toolsSent ?? 0));
     const now = new Date().toISOString();
     this.db
       .prepare(`
         INSERT INTO session_states(
           namespace, session_id, summary, last_compacted_seq,
-          requests_total, original_tokens_total, sent_tokens_total, saved_tokens_total, updated_at
+          requests_total, original_tokens_total, sent_tokens_total, saved_tokens_total, tools_saved_tokens_total, updated_at
         )
-        VALUES (?, ?, '', -1, 1, ?, ?, ?, ?)
+        VALUES (?, ?, '', -1, 1, ?, ?, ?, ?, ?)
         ON CONFLICT(namespace, session_id) DO UPDATE SET
           requests_total = session_states.requests_total + 1,
           original_tokens_total = session_states.original_tokens_total + excluded.original_tokens_total,
           sent_tokens_total = session_states.sent_tokens_total + excluded.sent_tokens_total,
           saved_tokens_total = session_states.saved_tokens_total + excluded.saved_tokens_total,
+          tools_saved_tokens_total = session_states.tools_saved_tokens_total + excluded.tools_saved_tokens_total,
           updated_at = excluded.updated_at
       `)
       .run(
@@ -2020,9 +2211,76 @@ export class MemoryRepository {
         input.originalTokens,
         input.sentTokens,
         saved,
+        toolsSaved,
         now,
       );
+
+    this.db
+      .prepare(`
+        INSERT INTO request_logs(
+          namespace, session_id, endpoint, mode, model,
+          original_tokens, sent_tokens, saved_tokens,
+          tools_original, tools_sent, tools_saved_tokens, created_at
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `)
+      .run(
+        input.namespace,
+        input.sessionId,
+        input.endpoint ?? "unknown",
+        input.mode ?? "passthrough",
+        input.model ?? "",
+        Math.round(input.originalTokens),
+        Math.round(input.sentTokens),
+        Math.round(saved),
+        toolsOriginal,
+        toolsSent,
+        toolsSaved,
+        now,
+      );
+
+    this.db
+      .prepare(`
+        DELETE FROM request_logs
+        WHERE id <= (
+          SELECT id FROM request_logs ORDER BY id DESC LIMIT 1 OFFSET 500
+        )
+      `)
+      .run();
+
     return this.getSessionState(input.namespace, input.sessionId)!;
+  }
+
+  listRecentRequestLogs(namespace?: string, limit = 50): RequestLogRecord[] {
+    const safeLimit = Math.max(1, Math.min(limit, 200));
+    const rows = (
+      namespace
+        ? this.db
+            .prepare(
+              "SELECT * FROM request_logs WHERE namespace = ? ORDER BY id DESC LIMIT ?",
+            )
+            .all(namespace, safeLimit)
+        : this.db
+            .prepare(
+              "SELECT * FROM request_logs ORDER BY id DESC LIMIT ?",
+            )
+            .all(safeLimit)
+    ) as any[];
+    return rows.map((row) => ({
+      id: Number(row.id),
+      namespace: row.namespace,
+      sessionId: row.session_id,
+      endpoint: row.endpoint,
+      mode: row.mode,
+      model: row.model ?? "",
+      originalTokens: Number(row.original_tokens),
+      sentTokens: Number(row.sent_tokens),
+      savedTokens: Number(row.saved_tokens),
+      toolsOriginal: Number(row.tools_original),
+      toolsSent: Number(row.tools_sent),
+      toolsSavedTokens: Number(row.tools_saved_tokens),
+      createdAt: row.created_at,
+    }));
   }
 
   listSessionStates(namespace?: string, limit = 20): SessionStateRecord[] {
@@ -2046,6 +2304,7 @@ export class MemoryRepository {
   buildContextPack(input: {
     namespace: string;
     query: string;
+    queryEmbedding?: number[];
     sessionId?: string;
     maxTokens?: number;
     memoryLimit?: number;
@@ -2118,11 +2377,26 @@ export class MemoryRepository {
       }
     }
 
-    const memories = this.recall(
-      input.namespace,
-      searchQuery,
-      input.memoryLimit ?? 6,
-    );
+    const memoryLimit = input.memoryLimit ?? 6;
+    const ftsMemories = this.recall(input.namespace, searchQuery, memoryLimit);
+    const mergedMap = new Map<number, MemoryRecord>();
+    for (const mem of ftsMemories) {
+      mergedMap.set(mem.id, mem);
+    }
+    if (input.queryEmbedding && input.queryEmbedding.length > 0 && mergedMap.size < memoryLimit) {
+      const semanticHits = this.semanticRecall(
+        input.namespace,
+        input.queryEmbedding,
+        memoryLimit,
+      );
+      for (const mem of semanticHits) {
+        if (!mergedMap.has(mem.id)) {
+          mergedMap.set(mem.id, mem);
+          if (mergedMap.size >= memoryLimit) break;
+        }
+      }
+    }
+    const memories = Array.from(mergedMap.values());
     let memoriesCount = 0;
     if (memories.length > 0) {
       const memLines = ["[Relevant Memories]"];
@@ -2286,7 +2560,24 @@ export class MemoryRepository {
       originalTokensTotal: Number(row.original_tokens_total),
       sentTokensTotal: Number(row.sent_tokens_total),
       savedTokensTotal: Number(row.saved_tokens_total),
+      toolsSavedTokensTotal: Number(row.tools_saved_tokens_total ?? 0),
       updatedAt: row.updated_at,
     };
   }
+}
+
+export function cosineSimilarity(a: number[], b: number[]): number {
+  if (a.length === 0 || a.length !== b.length) return 0;
+  let dot = 0;
+  let normA = 0;
+  let normB = 0;
+  for (let i = 0; i < a.length; i++) {
+    const va = a[i];
+    const vb = b[i];
+    dot += va * vb;
+    normA += va * va;
+    normB += vb * vb;
+  }
+  const denom = Math.sqrt(normA) * Math.sqrt(normB);
+  return denom > 0 ? dot / denom : 0;
 }

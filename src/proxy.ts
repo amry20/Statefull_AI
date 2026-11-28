@@ -1,5 +1,6 @@
 import http, { IncomingMessage, ServerResponse } from "node:http";
 import { URL } from "node:url";
+import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import {
   compactEvictedTurns,
   estimateTokens,
@@ -11,7 +12,13 @@ import {
   truncateChars,
   truncateHeadTail,
 } from "./compactor.js";
-import { MemoryRepository, SessionStateRecord } from "./memory.js";
+import {
+  MEMORY_TYPES,
+  MemoryRepository,
+  MemoryType,
+  SessionStateRecord,
+} from "./memory.js";
+import { createStatefulServer } from "./server.js";
 import {
   DynamicToolsConfig,
   ToolFormat,
@@ -32,6 +39,8 @@ export interface StatefulProxyConfig {
   maxSummaryChars?: number;
   maxOldToolChars?: number;
   summaryModel?: string;
+  autoExtractMemories?: boolean;
+  embeddingModel?: string;
   enabled?: boolean;
   requestTimeoutMs?: number;
   dynamicTools?: boolean;
@@ -645,6 +654,176 @@ function buildForwardHeaders(
 }
 
 const inFlightSummaryRefinements = new Set<string>();
+const inFlightEmbeddingBackfills = new Set<string>();
+const queryEmbeddingCache = new Map<string, number[]>();
+const MAX_EMBEDDING_CACHE = 256;
+const VALID_MEMORY_TYPES = new Set<string>(MEMORY_TYPES);
+
+async function fetchEmbeddingVector(options: {
+  upstreamBase: string;
+  upstreamApiKey?: string;
+  embeddingModel?: string;
+  text: string;
+  headers?: Record<string, string>;
+  timeoutMs?: number;
+}): Promise<number[] | undefined> {
+  const model = options.embeddingModel?.trim();
+  const cleanText = options.text.trim();
+  if (!model || !cleanText) return undefined;
+
+  const cacheKey = `${model}\0${cleanText}`;
+  const cached = queryEmbeddingCache.get(cacheKey);
+  if (cached) {
+    queryEmbeddingCache.delete(cacheKey);
+    queryEmbeddingCache.set(cacheKey, cached);
+    return cached;
+  }
+
+  const target = buildUpstreamUrl(options.upstreamBase, "/v1/embeddings");
+  const reqHeaders: Record<string, string> = {
+    "content-type": "application/json",
+  };
+  if (options.headers?.["authorization"]) {
+    reqHeaders["authorization"] = options.headers["authorization"];
+  } else if (options.headers?.["Authorization"]) {
+    reqHeaders["authorization"] = options.headers["Authorization"];
+  } else if (options.headers?.["x-api-key"]) {
+    reqHeaders["authorization"] = `Bearer ${options.headers["x-api-key"]}`;
+  } else if (options.upstreamApiKey) {
+    reqHeaders["authorization"] = `Bearer ${options.upstreamApiKey}`;
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), options.timeoutMs ?? 1500);
+  try {
+    const res = await fetch(target, {
+      method: "POST",
+      headers: reqHeaders,
+      signal: controller.signal,
+      body: JSON.stringify({
+        model,
+        input: truncateChars(cleanText, 2000),
+      }),
+    });
+    if (!res.ok) return undefined;
+    const data = (await res.json()) as any;
+    const vec = data?.data?.[0]?.embedding;
+    if (!Array.isArray(vec) || vec.length === 0 || typeof vec[0] !== "number") {
+      return undefined;
+    }
+    const cleanVec = vec.filter(
+      (v: unknown): v is number => typeof v === "number" && Number.isFinite(v),
+    );
+    if (cleanVec.length === 0) return undefined;
+
+    if (queryEmbeddingCache.size >= MAX_EMBEDDING_CACHE) {
+      const oldestKey = queryEmbeddingCache.keys().next().value;
+      if (oldestKey !== undefined) {
+        queryEmbeddingCache.delete(oldestKey);
+      }
+    }
+    queryEmbeddingCache.set(cacheKey, cleanVec);
+    return cleanVec;
+  } catch {
+    return undefined;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function scheduleMemoryEmbeddingBackfill(options: {
+  repository: MemoryRepository;
+  upstreamBase: string;
+  upstreamApiKey?: string;
+  embeddingModel?: string;
+  limit?: number;
+}): void {
+  const model = options.embeddingModel?.trim();
+  if (!model) return;
+  const lockKey = `${options.upstreamBase}\0${model}`;
+  if (inFlightEmbeddingBackfills.has(lockKey)) return;
+
+  const missing = options.repository.listMemoriesMissingEmbedding(options.limit ?? 15);
+  if (missing.length === 0) return;
+
+  inFlightEmbeddingBackfills.add(lockKey);
+  void (async () => {
+    try {
+      for (const item of missing) {
+        const text =
+          item.tags.length > 0
+            ? `${item.content}\nTags: ${item.tags.join(", ")}`
+            : item.content;
+        const vec = await fetchEmbeddingVector({
+          upstreamBase: options.upstreamBase,
+          upstreamApiKey: options.upstreamApiKey,
+          embeddingModel: model,
+          text,
+          timeoutMs: 8000,
+        });
+        if (vec) {
+          options.repository.setMemoryEmbedding(item.id, vec);
+        }
+      }
+    } catch {
+      // Best-effort background embedding backfill
+    } finally {
+      inFlightEmbeddingBackfills.delete(lockKey);
+    }
+  })();
+}
+
+function parseExtractedMemories(rawText: string): {
+  cleanSummary: string;
+  extracted: Array<{
+    type: MemoryType;
+    key?: string;
+    content: string;
+    tags?: string[];
+  }>;
+} {
+  const match = rawText.match(/<memories>([\s\S]*?)<\/memories>/i);
+  if (!match) {
+    return { cleanSummary: rawText.trim(), extracted: [] };
+  }
+  const cleanSummary = rawText.replace(/<memories>[\s\S]*?<\/memories>/gi, "").trim();
+  let jsonBody = match[1].trim();
+  jsonBody = jsonBody.replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/i, "").trim();
+
+  const extracted: Array<{
+    type: MemoryType;
+    key?: string;
+    content: string;
+    tags?: string[];
+  }> = [];
+  try {
+    const parsed = JSON.parse(jsonBody);
+    if (Array.isArray(parsed)) {
+      for (const item of parsed.slice(0, 5)) {
+        if (!item || typeof item !== "object") continue;
+        const rawType = typeof item.type === "string" ? item.type.trim().toLowerCase() : "fact";
+        const type: MemoryType = VALID_MEMORY_TYPES.has(rawType)
+          ? (rawType as MemoryType)
+          : "fact";
+        const content = typeof item.content === "string" ? item.content.trim() : "";
+        if (!content || content.length < 6) continue;
+        const key =
+          typeof item.key === "string" && item.key.trim()
+            ? item.key.trim().slice(0, 80)
+            : undefined;
+        const tags = Array.isArray(item.tags)
+          ? item.tags
+              .filter((t: unknown): t is string => typeof t === "string" && t.trim().length > 0)
+              .slice(0, 6)
+          : undefined;
+        extracted.push({ type, key, content: truncateChars(content, 500), tags });
+      }
+    }
+  } catch {
+    // Ignore invalid JSON from LLM
+  }
+  return { cleanSummary, extracted };
+}
 
 function extractSummaryResponseText(data: any): string {
   const msgContent = data?.choices?.[0]?.message?.content;
@@ -676,8 +855,11 @@ function extractSummaryResponseText(data: any): string {
 function scheduleBackgroundSummaryRefinement(options: {
   repository: MemoryRepository;
   upstreamBase: string;
+  upstreamApiKey?: string;
   headers: Record<string, string>;
   summaryModel: string;
+  autoExtractMemories?: boolean;
+  embeddingModel?: string;
   namespace: string;
   sessionId: string;
   currentSummary: string;
@@ -691,9 +873,16 @@ function scheduleBackgroundSummaryRefinement(options: {
   }
   inFlightSummaryRefinements.add(lockKey);
 
-  const promptText = [
+  const promptLines = [
     "Merge the previous session summary and newly evicted turns into a dense factual engineering digest (<= 450 words).",
     "Preserve exact file paths, function/symbol names, decisions, errors, and current goal.",
+  ];
+  if (options.autoExtractMemories) {
+    promptLines.push(
+      'If the newly evicted turns contain durable technical facts, architectural decisions, user preferences, or solved errors worth remembering across sessions, optionally append ONE block at the very end: <memories>[{"type":"decision","key":"short-slug","content":"concise fact","tags":["tag"]}]</memories> (max 5 items; valid types: fact, preference, decision, goal, learning, error, instruction). Omit <memories> if nothing durable.',
+    );
+  }
+  promptLines.push(
     "",
     `Previous summary:\n${options.currentSummary || "(none)"}`,
     "",
@@ -701,7 +890,8 @@ function scheduleBackgroundSummaryRefinement(options: {
     ...options.evicted.map(
       (t) => `[#${t.seq} ${t.role}] ${truncateChars(t.contentText.replace(/\s+/g, " "), 320)}`,
     ),
-  ].join("\n");
+  );
+  const promptText = promptLines.join("\n");
 
   const target = buildUpstreamUrl(options.upstreamBase, "/v1/chat/completions");
   const reqHeaders: Record<string, string> = {
@@ -757,48 +947,88 @@ function scheduleBackgroundSummaryRefinement(options: {
         return;
       }
       const data = (await res.json()) as any;
-      const refined = extractSummaryResponseText(data);
-      if (refined) {
-        const latest = options.repository.getSessionState(
-          options.namespace,
-          options.sessionId,
-        );
-        const targetSeq =
-          latest && latest.lastCompactedSeq > options.lastCompactedSeq
-            ? latest.lastCompactedSeq
-            : options.lastCompactedSeq;
+      const refinedRaw = extractSummaryResponseText(data);
+      if (refinedRaw) {
+        const parsedExtract = options.autoExtractMemories
+          ? parseExtractedMemories(refinedRaw)
+          : { cleanSummary: refinedRaw.trim(), extracted: [] };
+        const refined = parsedExtract.cleanSummary || options.currentSummary || "";
 
-        let finalSummary = truncateChars(refined, options.maxSummaryChars);
-        if (targetSeq > options.lastCompactedSeq) {
-          const deltaTurns = options.repository.getTurns(
-            options.namespace,
-            options.sessionId,
-            {
-              fromSeq: options.lastCompactedSeq + 1,
-              toSeqExclusive: targetSeq + 1,
-            },
-          );
-          if (deltaTurns.length > 0) {
-            finalSummary = compactEvictedTurns(
-              refined,
-              deltaTurns,
-              options.maxSummaryChars,
+        if (parsedExtract.extracted.length > 0) {
+          let storedCount = 0;
+          for (const item of parsedExtract.extracted) {
+            try {
+              options.repository.remember({
+                namespace: options.namespace,
+                type: item.type,
+                key: item.key,
+                content: item.content,
+                tags: item.tags,
+                confidence: 0.9,
+                source: `auto:${options.summaryModel}`,
+              });
+              storedCount += 1;
+            } catch {
+              // Ignore individual memory save failure
+            }
+          }
+          if (storedCount > 0) {
+            console.log(
+              `[stateful-memory] auto-extracted ${storedCount} memories for ${options.namespace}`,
             );
+            if (options.embeddingModel) {
+              scheduleMemoryEmbeddingBackfill({
+                repository: options.repository,
+                upstreamBase: options.upstreamBase,
+                upstreamApiKey: options.upstreamApiKey,
+                embeddingModel: options.embeddingModel,
+              });
+            }
           }
         }
 
-        options.repository.upsertSessionSummary({
-          namespace: options.namespace,
-          sessionId: options.sessionId,
-          summary: finalSummary,
-          lastCompactedSeq: targetSeq,
-          summarySource: `llm:${options.summaryModel}`,
-          summaryRefinedAt: new Date().toISOString(),
-          summaryError: null,
-        });
-        console.log(
-          `[stateful-summary] refined ${options.namespace}/${options.sessionId} via ${options.summaryModel} (seq <= ${targetSeq})`,
-        );
+        if (refined) {
+          const latest = options.repository.getSessionState(
+            options.namespace,
+            options.sessionId,
+          );
+          const targetSeq =
+            latest && latest.lastCompactedSeq > options.lastCompactedSeq
+              ? latest.lastCompactedSeq
+              : options.lastCompactedSeq;
+
+          let finalSummary = truncateChars(refined, options.maxSummaryChars);
+          if (targetSeq > options.lastCompactedSeq) {
+            const deltaTurns = options.repository.getTurns(
+              options.namespace,
+              options.sessionId,
+              {
+                fromSeq: options.lastCompactedSeq + 1,
+                toSeqExclusive: targetSeq + 1,
+              },
+            );
+            if (deltaTurns.length > 0) {
+              finalSummary = compactEvictedTurns(
+                refined,
+                deltaTurns,
+                options.maxSummaryChars,
+              );
+            }
+          }
+
+          options.repository.upsertSessionSummary({
+            namespace: options.namespace,
+            sessionId: options.sessionId,
+            summary: finalSummary,
+            lastCompactedSeq: targetSeq,
+            summarySource: `llm:${options.summaryModel}`,
+            summaryRefinedAt: new Date().toISOString(),
+            summaryError: null,
+          });
+          console.log(
+            `[stateful-summary] refined ${options.namespace}/${options.sessionId} via ${options.summaryModel} (seq <= ${targetSeq})`,
+          );
+        }
       } else {
         const finishReason = data?.choices?.[0]?.finish_reason ?? "unknown";
         const msg = `Summary model returned empty content (finish_reason=${String(finishReason)})`;
@@ -901,6 +1131,9 @@ function applyDynamicTools(options: {
 }): {
   toolsOriginalTokens: number;
   toolsSentTokens: number;
+  toolsOriginalCount: number;
+  toolsSentCount: number;
+  toolsSavedTokens: number;
   hiddenGroupsNotice: string;
   modified: boolean;
 } {
@@ -914,6 +1147,9 @@ function applyDynamicTools(options: {
     return {
       toolsOriginalTokens: 0,
       toolsSentTokens: 0,
+      toolsOriginalCount: 0,
+      toolsSentCount: 0,
+      toolsSavedTokens: 0,
       hiddenGroupsNotice: "",
       modified: false,
     };
@@ -965,6 +1201,9 @@ function applyDynamicTools(options: {
   return {
     toolsOriginalTokens: result.originalTokensEst,
     toolsSentTokens: result.sentTokensEst,
+    toolsOriginalCount: result.originalCount,
+    toolsSentCount: result.sentCount,
+    toolsSavedTokens: result.savedTokensEst,
     hiddenGroupsNotice: result.hiddenGroupsNotice,
     modified: result.pruned,
   };
@@ -991,6 +1230,12 @@ export function createStatefulProxyServer(
     savedSettings.summaryModel === undefined
       ? config.summaryModel
       : savedSettings.summaryModel || undefined;
+  let autoExtractMemories: boolean =
+    savedSettings.autoExtractMemories ?? config.autoExtractMemories ?? true;
+  let embeddingModel: string | undefined =
+    savedSettings.embeddingModel === undefined
+      ? config.embeddingModel
+      : savedSettings.embeddingModel || undefined;
   const enabled = config.enabled ?? true;
   const timeoutMs = config.requestTimeoutMs ?? DEFAULT_TIMEOUT_MS;
   const dynamicToolsConfig: DynamicToolsConfig = {
@@ -1020,6 +1265,14 @@ export function createStatefulProxyServer(
           `[stateful-maintenance] trimmed_raw=${mRes.trimmedRawJsonRows} pruned_sessions=${mRes.prunedSessions} vacuumed=${mRes.vacuumed} db_bytes=${mRes.dbSizeBytes}`,
         );
       }
+      if (embeddingModel) {
+        scheduleMemoryEmbeddingBackfill({
+          repository,
+          upstreamBase: config.upstream,
+          upstreamApiKey: config.upstreamApiKey,
+          embeddingModel,
+        });
+      }
     } catch {
       // Best-effort background maintenance
     }
@@ -1037,6 +1290,8 @@ export function createStatefulProxyServer(
     passThroughTokenBudget,
     contextTokenBudget,
     summaryModel: summaryModel ?? null,
+    autoExtractMemories,
+    embeddingModel: embeddingModel ?? null,
     dynamicTools: dynamicToolsConfig.enabled,
     maxTools: dynamicToolsConfig.maxTools,
     minToolsToFilter: dynamicToolsConfig.minToolsToFilter,
@@ -1095,6 +1350,7 @@ export function createStatefulProxyServer(
           dbInfo: repository.getDatabaseMetrics(),
           stats,
           sessions,
+          recentLogs: repository.listRecentRequestLogs(ns, 60),
           activeNamespace: targetNs,
           memories: repository.recall(targetNs, q, 20),
           tasks: repository.listTasks(targetNs, { status: "all", limit: 30 }),
@@ -1227,6 +1483,15 @@ export function createStatefulProxyServer(
             Math.min(8000, Math.round(parsed.contextTokenBudget)),
           );
         }
+        if (typeof parsed.autoExtractMemories === "boolean") {
+          patch.autoExtractMemories = parsed.autoExtractMemories;
+        }
+        if ("embeddingModel" in parsed) {
+          patch.embeddingModel =
+            typeof parsed.embeddingModel === "string" && parsed.embeddingModel.trim()
+              ? parsed.embeddingModel.trim()
+              : null;
+        }
 
         const saved = repository.saveProxySettings(patch);
         if (saved.summaryModel !== undefined) {
@@ -1244,6 +1509,20 @@ export function createStatefulProxyServer(
         if (saved.contextTokenBudget !== undefined) {
           contextTokenBudget = saved.contextTokenBudget;
         }
+        if (saved.autoExtractMemories !== undefined) {
+          autoExtractMemories = saved.autoExtractMemories;
+        }
+        if (saved.embeddingModel !== undefined) {
+          embeddingModel = saved.embeddingModel || undefined;
+          if (embeddingModel) {
+            scheduleMemoryEmbeddingBackfill({
+              repository,
+              upstreamBase: config.upstream,
+              upstreamApiKey: config.upstreamApiKey,
+              embeddingModel,
+            });
+          }
+        }
 
         res.writeHead(200, { "content-type": "application/json" });
         res.end(JSON.stringify({ ok: true, config: getPublicConfig() }));
@@ -1259,6 +1538,37 @@ export function createStatefulProxyServer(
         });
         res.writeHead(200, { "content-type": "application/json" });
         res.end(JSON.stringify({ ok: true, result }));
+        return;
+      }
+
+      if (route.upstreamPath === "/mcp") {
+        let parsedBody: unknown;
+        if (method === "POST") {
+          const bodyBuf = await readBodyBuffer(req, 2 * 1024 * 1024);
+          try {
+            parsedBody = bodyBuf.length > 0 ? JSON.parse(bodyBuf.toString("utf8")) : undefined;
+          } catch {
+            res.writeHead(400, { "content-type": "application/json" });
+            res.end(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                error: { code: -32700, message: "Parse error: Invalid JSON" },
+                id: null,
+              }),
+            );
+            return;
+          }
+        }
+        const mcpServer = createStatefulServer(repository);
+        const transport = new StreamableHTTPServerTransport({
+          sessionIdGenerator: undefined,
+        });
+        res.on("close", () => {
+          void transport.close();
+          void mcpServer.close();
+        });
+        await mcpServer.connect(transport);
+        await transport.handleRequest(req, res, parsedBody);
         return;
       }
 
@@ -1375,6 +1685,12 @@ export function createStatefulProxyServer(
                 sessionId,
                 originalTokens: totalOriginal,
                 sentTokens: totalSent,
+                toolsOriginal: toolRes.toolsOriginalCount,
+                toolsSent: toolRes.toolsSentCount,
+                toolsSavedTokens: toolRes.toolsSavedTokens,
+                endpoint: route.upstreamPath,
+                mode: "passthrough-short",
+                model: typeof payload.model === "string" ? payload.model : "",
               });
             } else {
               const cutIdx = findSafeOpenAICutIndex(
@@ -1425,6 +1741,12 @@ export function createStatefulProxyServer(
                   sessionId,
                   originalTokens: totalOriginal,
                   sentTokens: totalSent,
+                  toolsOriginal: toolRes.toolsOriginalCount,
+                  toolsSent: toolRes.toolsSentCount,
+                  toolsSavedTokens: toolRes.toolsSavedTokens,
+                  endpoint: route.upstreamPath,
+                  mode: "passthrough-boundary",
+                  model: typeof payload.model === "string" ? payload.model : "",
                 });
               } else {
                 let state = repository.getSessionState(route.namespace, sessionId);
@@ -1457,8 +1779,11 @@ export function createStatefulProxyServer(
                     scheduleBackgroundSummaryRefinement({
                       repository,
                       upstreamBase,
+                      upstreamApiKey: config.upstreamApiKey,
                       headers: forwardHeaders,
                       summaryModel: summaryModel,
+                      autoExtractMemories,
+                      embeddingModel,
                       namespace: route.namespace,
                       sessionId,
                       currentSummary: state?.summary ?? "",
@@ -1471,10 +1796,20 @@ export function createStatefulProxyServer(
 
                 const activeUser = findActiveUserRequest(normalized);
                 const query = buildRetrievalQuery(normalized, activeUser);
+                const queryEmbedding = embeddingModel
+                  ? await fetchEmbeddingVector({
+                      upstreamBase,
+                      upstreamApiKey: config.upstreamApiKey,
+                      embeddingModel,
+                      text: query,
+                      headers: forwardHeaders,
+                    })
+                  : undefined;
                 const pack = repository.buildContextPack({
                   namespace: route.namespace,
                   sessionId,
                   query,
+                  queryEmbedding,
                   maxTokens: contextTokenBudget,
                   excludeTurnSeqFrom: cutIdx,
                 });
@@ -1550,6 +1885,12 @@ export function createStatefulProxyServer(
                   sessionId,
                   originalTokens: totalOriginal,
                   sentTokens,
+                  toolsOriginal: toolRes.toolsOriginalCount,
+                  toolsSent: toolRes.toolsSentCount,
+                  toolsSavedTokens: toolRes.toolsSavedTokens,
+                  endpoint: route.upstreamPath,
+                  mode: "compacted",
+                  model: typeof payload.model === "string" ? payload.model : "",
                 });
               }
             }
@@ -1616,6 +1957,12 @@ export function createStatefulProxyServer(
                 sessionId,
                 originalTokens: totalOriginal,
                 sentTokens: totalSent,
+                toolsOriginal: toolRes.toolsOriginalCount,
+                toolsSent: toolRes.toolsSentCount,
+                toolsSavedTokens: toolRes.toolsSavedTokens,
+                endpoint: route.upstreamPath,
+                mode: "passthrough-short",
+                model: typeof payload.model === "string" ? payload.model : "",
               });
             } else {
               const cutIdx = findSafeAnthropicCutIndex(
@@ -1665,6 +2012,12 @@ export function createStatefulProxyServer(
                   sessionId,
                   originalTokens: totalOriginal,
                   sentTokens: totalSent,
+                  toolsOriginal: toolRes.toolsOriginalCount,
+                  toolsSent: toolRes.toolsSentCount,
+                  toolsSavedTokens: toolRes.toolsSavedTokens,
+                  endpoint: route.upstreamPath,
+                  mode: "passthrough-boundary",
+                  model: typeof payload.model === "string" ? payload.model : "",
                 });
               } else {
                 let state = repository.getSessionState(route.namespace, sessionId);
@@ -1697,8 +2050,11 @@ export function createStatefulProxyServer(
                     scheduleBackgroundSummaryRefinement({
                       repository,
                       upstreamBase,
+                      upstreamApiKey: config.upstreamApiKey,
                       headers: forwardHeaders,
                       summaryModel: summaryModel,
+                      autoExtractMemories,
+                      embeddingModel,
                       namespace: route.namespace,
                       sessionId,
                       currentSummary: state?.summary ?? "",
@@ -1711,10 +2067,20 @@ export function createStatefulProxyServer(
 
                 const activeUser = findActiveUserRequest(normalized);
                 const query = buildRetrievalQuery(normalized, activeUser);
+                const queryEmbedding = embeddingModel
+                  ? await fetchEmbeddingVector({
+                      upstreamBase,
+                      upstreamApiKey: config.upstreamApiKey,
+                      embeddingModel,
+                      text: query,
+                      headers: forwardHeaders,
+                    })
+                  : undefined;
                 const pack = repository.buildContextPack({
                   namespace: route.namespace,
                   sessionId,
                   query,
+                  queryEmbedding,
                   maxTokens: contextTokenBudget,
                   excludeTurnSeqFrom: cutIdx,
                 });
@@ -1773,6 +2139,12 @@ export function createStatefulProxyServer(
                   sessionId,
                   originalTokens: totalOriginal,
                   sentTokens,
+                  toolsOriginal: toolRes.toolsOriginalCount,
+                  toolsSent: toolRes.toolsSentCount,
+                  toolsSavedTokens: toolRes.toolsSavedTokens,
+                  endpoint: route.upstreamPath,
+                  mode: "compacted",
+                  model: typeof payload.model === "string" ? payload.model : "",
                 });
               }
             }
@@ -1831,8 +2203,11 @@ export function createStatefulProxyServer(
                     scheduleBackgroundSummaryRefinement({
                       repository,
                       upstreamBase,
+                      upstreamApiKey: config.upstreamApiKey,
                       headers: forwardHeaders,
                       summaryModel: summaryModel,
+                      autoExtractMemories,
+                      embeddingModel,
                       namespace: route.namespace,
                       sessionId,
                       currentSummary: state?.summary ?? "",
@@ -1844,10 +2219,20 @@ export function createStatefulProxyServer(
                 }
                 const activeUser = findActiveUserRequest(normalized);
                 const query = buildRetrievalQuery(normalized, activeUser);
+                const queryEmbedding = embeddingModel
+                  ? await fetchEmbeddingVector({
+                      upstreamBase,
+                      upstreamApiKey: config.upstreamApiKey,
+                      embeddingModel,
+                      text: query,
+                      headers: forwardHeaders,
+                    })
+                  : undefined;
                 const pack = repository.buildContextPack({
                   namespace: route.namespace,
                   sessionId,
                   query,
+                  queryEmbedding,
                   maxTokens: contextTokenBudget,
                   excludeTurnSeqFrom: cutIdx,
                 });
@@ -1917,6 +2302,12 @@ export function createStatefulProxyServer(
                   sessionId,
                   originalTokens: totalOriginal,
                   sentTokens,
+                  toolsOriginal: toolRes.toolsOriginalCount,
+                  toolsSent: toolRes.toolsSentCount,
+                  toolsSavedTokens: toolRes.toolsSavedTokens,
+                  endpoint: route.upstreamPath,
+                  mode: "compacted",
+                  model: typeof payload.model === "string" ? payload.model : "",
                 });
               } else {
                 const toolRes = applyDynamicTools({
@@ -1958,6 +2349,12 @@ export function createStatefulProxyServer(
                   sessionId,
                   originalTokens: totalOriginal,
                   sentTokens: totalSent,
+                  toolsOriginal: toolRes.toolsOriginalCount,
+                  toolsSent: toolRes.toolsSentCount,
+                  toolsSavedTokens: toolRes.toolsSavedTokens,
+                  endpoint: route.upstreamPath,
+                  mode: "passthrough-short",
+                  model: typeof payload.model === "string" ? payload.model : "",
                 });
               }
             }

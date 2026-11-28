@@ -98,7 +98,7 @@ test("migrates v1 database to v5 without losing rows and persists proxy_settings
 
     const repo = new MemoryRepository(dbPath);
     const stats = repo.getStats("legacy");
-    assert.equal(stats.schemaVersion, 7);
+    assert.equal(stats.schemaVersion, 8);
     assert.equal(stats.stats[0].memoriesTotal, 1);
     assert.equal(repo.recall("legacy", "calibration", 8).length, 1);
 
@@ -106,6 +106,8 @@ test("migrates v1 database to v5 without losing rows and persists proxy_settings
       summaryModel: "commandcode/cheap-mini",
       dynamicTools: false,
       maxTools: 44,
+      autoExtractMemories: false,
+      embeddingModel: "text-embedding-3-small",
     });
     repo.close();
 
@@ -114,6 +116,8 @@ test("migrates v1 database to v5 without losing rows and persists proxy_settings
     assert.equal(loaded.summaryModel, "commandcode/cheap-mini");
     assert.equal(loaded.dynamicTools, false);
     assert.equal(loaded.maxTools, 44);
+    assert.equal(loaded.autoExtractMemories, false);
+    assert.equal(loaded.embeddingModel, "text-embedding-3-small");
     reopened.close();
   } finally {
     await removeDirectory(dir);
@@ -464,6 +468,76 @@ test("trims compacted raw_json, prunes old FIFO sessions while preserving memori
     assert.ok(repo.getSessionState("ret", "s-newest"));
     // Durable memory must survive session pruning
     assert.equal(repo.recall("ret", "durable", 5).length, 1);
+  } finally {
+    repo.close();
+  }
+});
+
+test("supports semantic embeddings recall, invalidates stale embeddings on update, and logs tool savings", () => {
+  const repo = new MemoryRepository(":memory:");
+  try {
+    const m1 = repo.remember({
+      namespace: "sem",
+      key: "sensor-gain",
+      type: "fact",
+      content: "Accelerometer gain uses 24-bit ADC reference 2.5V",
+      tags: ["hardware"],
+    });
+    const m2 = repo.remember({
+      namespace: "sem",
+      key: "network-ntp",
+      type: "decision",
+      content: "Sync station clock via Chrony GPS PPS",
+      tags: ["timing"],
+    });
+
+    assert.equal(repo.listMemoriesMissingEmbedding(10).length, 2);
+    repo.setMemoryEmbedding(m1.id, [1, 0, 0]);
+    repo.setMemoryEmbedding(m2.id, [0, 1, 0]);
+    assert.equal(repo.listMemoriesMissingEmbedding(10).length, 0);
+
+    // Query vector points closely to m1 even with zero overlapping FTS keywords
+    const pack = repo.buildContextPack({
+      namespace: "sem",
+      query: "unrelated phrasing zzzqx",
+      queryEmbedding: [0.95, 0.05, 0],
+    });
+    assert.equal(pack.memoriesCount, 1);
+    assert.match(pack.text, /24-bit ADC reference/);
+
+    // Updating content resets embedding back to NULL
+    repo.remember({
+      namespace: "sem",
+      key: "sensor-gain",
+      type: "fact",
+      content: "Accelerometer gain updated to 32-bit ADC reference",
+    });
+    const missing = repo.listMemoriesMissingEmbedding(10);
+    assert.equal(missing.length, 1);
+    assert.equal(missing[0].id, m1.id);
+
+    const state = repo.recordProxyUsage({
+      namespace: "sem",
+      sessionId: "sess-logs",
+      originalTokens: 1200,
+      sentTokens: 450,
+      toolsOriginal: 25,
+      toolsSent: 10,
+      toolsSavedTokens: 600,
+      endpoint: "/v1/chat/completions",
+      mode: "compacted",
+      model: "gpt-4.1",
+    });
+    assert.equal(state.toolsSavedTokensTotal, 600);
+
+    const logs = repo.listRecentRequestLogs("sem", 10);
+    assert.equal(logs.length, 1);
+    assert.equal(logs[0].endpoint, "/v1/chat/completions");
+    assert.equal(logs[0].mode, "compacted");
+    assert.equal(logs[0].model, "gpt-4.1");
+    assert.equal(logs[0].toolsOriginal, 25);
+    assert.equal(logs[0].toolsSent, 10);
+    assert.equal(logs[0].toolsSavedTokens, 600);
   } finally {
     repo.close();
   }

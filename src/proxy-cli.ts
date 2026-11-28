@@ -47,6 +47,10 @@ const proxy = createStatefulProxyServer(repository, {
   maxSummaryChars: parseIntEnv("STATEFUL_PROXY_MAX_SUMMARY_CHARS", 2800),
   maxOldToolChars: parseIntEnv("STATEFUL_PROXY_MAX_OLD_TOOL_CHARS", 3500),
   summaryModel: process.env.STATEFUL_PROXY_SUMMARY_MODEL || undefined,
+  autoExtractMemories:
+    process.env.STATEFUL_PROXY_AUTO_EXTRACT_MEMORIES !== "false" &&
+    process.env.STATEFUL_PROXY_AUTO_EXTRACT_MEMORIES !== "0",
+  embeddingModel: process.env.STATEFUL_PROXY_EMBEDDING_MODEL || undefined,
   enabled: process.env.STATEFUL_PROXY_ENABLED !== "false",
   requestTimeoutMs: parseIntEnv("STATEFUL_PROXY_TIMEOUT_MS", 180_000),
   dynamicTools:
@@ -75,7 +79,7 @@ proxy.server.listen(port, host, () => {
     `[stateful-context-proxy] Optional per-project URL: http://${host}:${port}/ns/<project>/v1 (or header x-stateful-namespace)`,
   );
   console.log(
-    `[stateful-context-proxy] Dashboard UI: http://${host}:${port}/ui | Health: http://${host}:${port}/health | Stats: http://${host}:${port}/stateful/stats`,
+    `[stateful-context-proxy] Dashboard UI: http://${host}:${port}/ui | Remote MCP: http://${host}:${port}/mcp | Health: http://${host}:${port}/health`,
   );
 });
 
