@@ -208,14 +208,25 @@ export function renderDashboardHtml(): string {
       flex: 1;
       min-width: 220px;
     }
+    .table-wrap {
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      overflow: auto;
+      max-height: 360px;
+      background: rgba(11, 15, 23, 0.35);
+    }
+    .table-wrap.tall {
+      max-height: 460px;
+    }
     table {
       width: 100%;
-      border-collapse: collapse;
+      border-collapse: separate;
+      border-spacing: 0;
       font-size: 13px;
     }
     th, td {
       text-align: left;
-      padding: 9px 10px;
+      padding: 7px 10px;
       border-bottom: 1px solid var(--border);
       vertical-align: top;
     }
@@ -225,6 +236,40 @@ export function renderDashboardHtml(): string {
       font-size: 12px;
       text-transform: uppercase;
       letter-spacing: 0.03em;
+    }
+    .table-wrap thead th {
+      position: sticky;
+      top: 0;
+      z-index: 2;
+      background: var(--panel-2);
+    }
+    .table-wrap tbody tr:last-child td {
+      border-bottom: none;
+    }
+    .nowrap { white-space: nowrap; }
+    .pager {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      margin-top: 10px;
+      font-size: 12px;
+      color: var(--muted);
+    }
+    .pager-controls {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .pager button {
+      padding: 4px 10px;
+      font-size: 12px;
+    }
+    .pager button:disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
+      border-color: var(--border);
     }
     tr.clickable { cursor: pointer; }
     tr.clickable:hover { background: var(--panel-2); }
@@ -333,7 +378,21 @@ export function renderDashboardHtml(): string {
     </div>
 
     <section id="tab-sessions" class="panel">
-      <div id="sessionsTable"></div>
+      <div class="toolbar">
+        <input id="sessionQuery" type="text" placeholder="Filter session ID, namespace, or summary..." />
+        <label class="toggle">
+          <input type="checkbox" id="sessionOnlySaved" />
+          Saved &gt; 0 only
+        </label>
+        <select id="sessionPageSize" title="Rows per page">
+          <option value="10" selected>10 / page</option>
+          <option value="25">25 / page</option>
+          <option value="50">50 / page</option>
+          <option value="0">All</option>
+        </select>
+      </div>
+      <div id="sessionsTable" class="table-wrap"></div>
+      <div id="sessionsPager" class="pager hidden"></div>
       <div id="sessionDetail" class="detail-box hidden"></div>
     </section>
 
@@ -342,7 +401,7 @@ export function renderDashboardHtml(): string {
         <input id="memQuery" type="text" placeholder="Filter memories (FTS5 / fuzzy)..." />
         <button id="memSearchBtn" class="primary">Search</button>
       </div>
-      <div id="memoriesList"></div>
+      <div id="memoriesList" class="table-wrap tall"></div>
     </section>
 
     <section id="tab-tasks" class="panel hidden">
@@ -363,11 +422,11 @@ export function renderDashboardHtml(): string {
         <input id="turnQuery" type="text" placeholder="Search stored proxy turns (leave empty for recent)..." />
         <button id="turnSearchBtn" class="primary">Search Turns</button>
       </div>
-      <div id="turnsList"></div>
+      <div id="turnsList" class="table-wrap tall"></div>
     </section>
 
     <section id="tab-logs" class="panel hidden">
-      <div id="logsList"></div>
+      <div id="logsList" class="table-wrap tall"></div>
     </section>
 
     <section id="tab-settings" class="panel hidden">
@@ -445,6 +504,10 @@ export function renderDashboardHtml(): string {
       activeTab: "sessions",
       models: [],
       configHydrated: false,
+      sessionQuery: "",
+      sessionOnlySaved: false,
+      sessionPageSize: 10,
+      sessionPage: 1,
     };
 
     function esc(value) {
@@ -597,21 +660,52 @@ export function renderDashboardHtml(): string {
 
     function renderSessions(sessions) {
       const box = document.getElementById("sessionsTable");
+      const pager = document.getElementById("sessionsPager");
+      const detail = document.getElementById("sessionDetail");
       if (sessions.length === 0) {
         box.innerHTML = '<div class="empty">No recorded sessions yet.</div>';
-        document.getElementById("sessionDetail").classList.add("hidden");
+        pager.classList.add("hidden");
+        detail.classList.add("hidden");
         return;
       }
 
-      if (!state.selectedSessionKey && sessions[0]) {
-        state.selectedSessionKey = sessions[0].namespace + "::" + sessions[0].sessionId;
+      const q = state.sessionQuery.trim().toLowerCase();
+      const filtered = sessions.filter((s) => {
+        if (state.sessionOnlySaved && Number(s.savedTokensTotal || 0) <= 0) return false;
+        if (!q) return true;
+        const hay = (
+          String(s.sessionId || "") + " " +
+          String(s.namespace || "") + " " +
+          String(s.summary || "")
+        ).toLowerCase();
+        return hay.includes(q);
+      });
+
+      if (filtered.length === 0) {
+        box.innerHTML = '<div class="empty">No sessions match the current filter.</div>';
+        pager.classList.add("hidden");
+        detail.classList.add("hidden");
+        return;
+      }
+
+      const pageSize = Number(state.sessionPageSize || 0);
+      const totalPages = pageSize > 0 ? Math.max(1, Math.ceil(filtered.length / pageSize)) : 1;
+      if (state.sessionPage > totalPages) state.sessionPage = totalPages;
+      if (state.sessionPage < 1) state.sessionPage = 1;
+      const startIdx = pageSize > 0 ? (state.sessionPage - 1) * pageSize : 0;
+      const pageRows = pageSize > 0 ? filtered.slice(startIdx, startIdx + pageSize) : filtered;
+
+      const selectedExists = state.selectedSessionKey &&
+        filtered.some((s) => (s.namespace + "::" + s.sessionId) === state.selectedSessionKey);
+      if (!selectedExists && pageRows[0]) {
+        state.selectedSessionKey = pageRows[0].namespace + "::" + pageRows[0].sessionId;
       }
 
       let html = "<table><thead><tr>" +
         "<th>Session</th><th>Namespace</th><th>Summary</th><th>Requests</th><th>Original</th><th>Sent</th><th>Saved</th><th>Tools</th><th>Updated</th>" +
         "</tr></thead><tbody>";
 
-      for (const s of sessions) {
+      for (const s of pageRows) {
         const key = s.namespace + "::" + s.sessionId;
         const selected = key === state.selectedSessionKey ? " selected" : "";
         const toolsCount = Array.isArray(s.activeTools) ? s.activeTools.length : 0;
@@ -622,20 +716,26 @@ export function renderDashboardHtml(): string {
           : isLlm
             ? '<span class="pill green" title="' + esc(src) + '">LLM</span>'
             : '<span class="pill">heuristic</span>';
+        const toolsText = toolsCount + " sticky" +
+          (Number(s.toolsSavedTokensTotal || 0) > 0
+            ? ' <span class="hint">(-' + fmtNum(s.toolsSavedTokensTotal) + "t)</span>"
+            : "");
         html += '<tr class="clickable' + selected + '" data-skey="' + esc(key) + '">' +
-          '<td class="mono">' + esc(s.sessionId) + "</td>" +
-          '<td><span class="pill">' + esc(s.namespace) + "</span></td>" +
-          "<td>" + sumBadge + "</td>" +
-          "<td>" + fmtNum(s.requestsTotal) + "</td>" +
-          "<td>" + fmtNum(s.originalTokensTotal) + "</td>" +
-          "<td>" + fmtNum(s.sentTokensTotal) + "</td>" +
-          '<td><span class="pill green">' + fmtNum(s.savedTokensTotal) + " (" + fmtPct(s.savedTokensTotal, s.originalTokensTotal) + ")</span></td>" +
-          "<td>" + toolsCount + " sticky" + (Number(s.toolsSavedTokensTotal || 0) > 0 ? '<br><span class="hint">' + fmtNum(s.toolsSavedTokensTotal) + "t saved</span>" : "") + "</td>" +
-          '<td class="mono">' + esc(fmtTime(s.updatedAt)) + "</td>" +
+          '<td class="mono nowrap">' + esc(s.sessionId) + "</td>" +
+          '<td class="nowrap"><span class="pill">' + esc(s.namespace) + "</span></td>" +
+          '<td class="nowrap">' + sumBadge + "</td>" +
+          '<td class="nowrap">' + fmtNum(s.requestsTotal) + "</td>" +
+          '<td class="nowrap">' + fmtNum(s.originalTokensTotal) + "</td>" +
+          '<td class="nowrap">' + fmtNum(s.sentTokensTotal) + "</td>" +
+          '<td class="nowrap"><span class="pill green">' + fmtNum(s.savedTokensTotal) + " (" + fmtPct(s.savedTokensTotal, s.originalTokensTotal) + ")</span></td>" +
+          '<td class="nowrap">' + toolsText + "</td>" +
+          '<td class="mono nowrap">' + esc(fmtTime(s.updatedAt)) + "</td>" +
           "</tr>";
       }
       html += "</tbody></table>";
+      const prevScroll = box.scrollTop;
       box.innerHTML = html;
+      box.scrollTop = prevScroll;
 
       box.querySelectorAll("tr[data-skey]").forEach((tr) => {
         tr.addEventListener("click", () => {
@@ -644,8 +744,42 @@ export function renderDashboardHtml(): string {
         });
       });
 
-      const active = sessions.find((s) => (s.namespace + "::" + s.sessionId) === state.selectedSessionKey);
-      const detail = document.getElementById("sessionDetail");
+      pager.classList.remove("hidden");
+      const endIdx = startIdx + pageRows.length;
+      const countText = "Showing " + (startIdx + 1) + "-" + endIdx + " of " + filtered.length +
+        (filtered.length !== sessions.length ? " (filtered from " + sessions.length + ")" : "");
+      pager.innerHTML =
+        "<span>" + esc(countText) + "</span>" +
+        (totalPages > 1
+          ? '<div class="pager-controls">' +
+              '<button type="button" id="sessPrevBtn"' + (state.sessionPage <= 1 ? " disabled" : "") + ">Prev</button>" +
+              "<span>Page " + state.sessionPage + " / " + totalPages + "</span>" +
+              '<button type="button" id="sessNextBtn"' + (state.sessionPage >= totalPages ? " disabled" : "") + ">Next</button>" +
+            "</div>"
+          : "");
+
+      const prevBtn = document.getElementById("sessPrevBtn");
+      const nextBtn = document.getElementById("sessNextBtn");
+      if (prevBtn) {
+        prevBtn.addEventListener("click", () => {
+          if (state.sessionPage > 1) {
+            state.sessionPage -= 1;
+            box.scrollTop = 0;
+            renderSessions(sessions);
+          }
+        });
+      }
+      if (nextBtn) {
+        nextBtn.addEventListener("click", () => {
+          if (state.sessionPage < totalPages) {
+            state.sessionPage += 1;
+            box.scrollTop = 0;
+            renderSessions(sessions);
+          }
+        });
+      }
+
+      const active = filtered.find((s) => (s.namespace + "::" + s.sessionId) === state.selectedSessionKey);
       if (!active) {
         detail.classList.add("hidden");
         return;
@@ -898,8 +1032,24 @@ export function renderDashboardHtml(): string {
     });
     document.getElementById("nsSelect").addEventListener("change", () => {
       state.selectedSessionKey = null;
+      state.sessionPage = 1;
       void loadOverview();
       if (state.activeTab === "turns") void loadTurns();
+    });
+    document.getElementById("sessionQuery").addEventListener("input", (e) => {
+      state.sessionQuery = e.target.value;
+      state.sessionPage = 1;
+      if (state.overview) renderSessions(state.overview.sessions || []);
+    });
+    document.getElementById("sessionOnlySaved").addEventListener("change", (e) => {
+      state.sessionOnlySaved = e.target.checked;
+      state.sessionPage = 1;
+      if (state.overview) renderSessions(state.overview.sessions || []);
+    });
+    document.getElementById("sessionPageSize").addEventListener("change", (e) => {
+      state.sessionPageSize = Number.parseInt(e.target.value, 10) || 0;
+      state.sessionPage = 1;
+      if (state.overview) renderSessions(state.overview.sessions || []);
     });
     document.getElementById("memSearchBtn").addEventListener("click", () => void loadOverview());
     document.getElementById("memQuery").addEventListener("keydown", (e) => {
