@@ -1242,7 +1242,9 @@ test("Background summary refinement skips VS Code scaffolding and unwraps <userR
     });
     assert.equal(res2.status, 200);
 
-    for (let i = 0; i < 40 && summaryPrompts.length === 0; i += 1) {
+    for (let i = 0; i < 40; i += 1) {
+      const st = repo.getSessionState("scaff-ns", "sess-wrapped");
+      if (summaryPrompts.length > 0 && st?.summarySource === "llm:commandcode/cheap-mini") break;
       await new Promise((r) => setTimeout(r, 25));
     }
     assert.equal(summaryPrompts.length, 1);
@@ -1316,6 +1318,91 @@ test("Head-tail preserves end question inside long pasted <userRequest> and Loop
     assert.match(sysMsg, /padahal isinya cuma chat biasa, apa penyebabnya\?/);
     assert.match(pinnedMsg, /padahal isinya cuma chat biasa, apa penyebabnya\?/);
     assert.match(sysMsg, /\[Loop Guard\].*ctx_execute.*4 times/);
+  } finally {
+    await proxy.close();
+    await closeServer(mock9Router);
+    repo.close();
+  }
+});
+
+test("Old tool output capping preserves middle stack trace and Loop Guard ignores 6 distinct commands", async () => {
+  const capturedBodies: any[] = [];
+
+  const mock9Router = http.createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const c of req) chunks.push(c as Buffer);
+    capturedBodies.push(JSON.parse(Buffer.concat(chunks).toString("utf8")));
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(
+      JSON.stringify({
+        id: "resp-stack",
+        choices: [{ message: { role: "assistant", content: "OK" } }],
+      }),
+    );
+  });
+
+  const upstreamPort = await startServer(mock9Router);
+  const repo = new MemoryRepository(":memory:");
+  const proxy = createStatefulProxyServer(repo, {
+    upstream: `http://127.0.0.1:${upstreamPort}/v1`,
+    recentMessages: 12,
+    recentTokenBudget: 1300,
+    passThroughTokenBudget: 200,
+    maxOldToolChars: 1200,
+  });
+  const proxyPort = await startServer(proxy.server);
+
+  try {
+    const headNoise = Array.from({ length: 25 }, (_, i) => `11-29 10:00:0${i % 9}.100  1234  1234 I ActivityManager: boot step ${i}`).join("\n");
+    const crashBlock = [
+      "11-29 10:01:00.000  9999  9999 E AndroidRuntime: FATAL EXCEPTION: main",
+      "11-29 10:01:00.001  9999  9999 E AndroidRuntime: Process: com.example.aiagent, PID: 9999",
+      "11-29 10:01:00.002  9999  9999 E AndroidRuntime: java.lang.IllegalStateException: Missing API key",
+      "11-29 10:01:00.003  9999  9999 E AndroidRuntime: \tat com.example.aiagent.agent.AgentEngine.runTurn(AgentEngine.kt:84)",
+      "11-29 10:01:00.004  9999  9999 E AndroidRuntime: Shutting down VM",
+    ].join("\n");
+    const tailNoise = Array.from({ length: 25 }, (_, i) => `11-29 10:02:0${i % 9}.200  1234  1234 D WifiStateMachine: idle tick ${i}`).join("\n");
+    const bigLogcat = `${headNoise}\n${crashBlock}\n${tailNoise}`;
+    const filler = "earlier android session history ".repeat(40);
+
+    const messages = [
+      { role: "user", content: `Setup android project ${filler}` },
+      { role: "assistant", content: `Ready. ${filler}` },
+      { role: "user", content: `Build initial APK ${filler}` },
+      { role: "assistant", content: `Built v0.4.2. ${filler}` },
+      { role: "user", content: "Debug crash AndroidRuntime di device" },
+      { role: "assistant", content: null, tool_calls: [{ id: "c1", type: "function", function: { name: "ctx_execute", arguments: "{\"code\":\"adb logcat -d\"}" } }] },
+      { role: "tool", tool_call_id: "c1", content: bigLogcat },
+      { role: "assistant", content: null, tool_calls: [{ id: "c2", type: "function", function: { name: "ctx_execute", arguments: "{\"code\":\"adb shell dumpsys package\"}" } }] },
+      { role: "tool", tool_call_id: "c2", content: "versionCode=14 versionName=0.4.2" },
+      { role: "assistant", content: null, tool_calls: [{ id: "c3", type: "function", function: { name: "ctx_execute", arguments: "{\"code\":\"adb shell input tap 984 2016\"}" } }] },
+      { role: "tool", tool_call_id: "c3", content: "tap ok" },
+      { role: "assistant", content: null, tool_calls: [{ id: "c4", type: "function", function: { name: "ctx_execute", arguments: "{\"code\":\"adb shell uiautomator dump\"}" } }] },
+      { role: "tool", tool_call_id: "c4", content: "dump ok" },
+      { role: "assistant", content: null, tool_calls: [{ id: "c5", type: "function", function: { name: "ctx_execute", arguments: "{\"code\":\"git status\"}" } }] },
+      { role: "tool", tool_call_id: "c5", content: "clean" },
+      { role: "assistant", content: null, tool_calls: [{ id: "c6", type: "function", function: { name: "ctx_execute", arguments: "{\"code\":\"./gradlew assembleDebug\"}" } }] },
+      { role: "tool", tool_call_id: "c6", content: "BUILD SUCCESSFUL" },
+    ];
+
+    const res = await fetch(`http://127.0.0.1:${proxyPort}/ns/stack-ns/v1/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: "gpt-4.1", messages }),
+    });
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get("x-stateful-mode"), "compacted");
+
+    const sentMsgs = capturedBodies[0].messages as any[];
+    const sysText = String(sentMsgs[0].content || "");
+    assert.doesNotMatch(sysText, /\[Loop Guard\]/);
+
+    const cappedToolMsg = sentMsgs.find((m) => m.tool_call_id === "c1");
+    assert.ok(cappedToolMsg);
+    assert.ok(cappedToolMsg.content.length <= 1200);
+    assert.match(cappedToolMsg.content, /AndroidRuntime: FATAL EXCEPTION/);
+    assert.match(cappedToolMsg.content, /Shutting down VM/);
+    assert.match(cappedToolMsg.content, /AgentEngine\.runTurn/);
   } finally {
     await proxy.close();
     await closeServer(mock9Router);
@@ -1458,7 +1545,7 @@ test("auto-extracts memories from LLM summary, supports semantic embeddings & lo
               {
                 message: {
                   content:
-                    'Summary: Investigated sensor DMA framing.\n\n<memories>[{"type":"decision","key":"dma-ringbuffer","content":"DMA circular ringbuffer uses 4KB pages to prevent overrun","tags":["dma"]}]</memories>',
+                    'Summary: Investigated sensor DMA framing.\n\n<memories>[{"type":"decision","key":"dma-ringbuffer","content":"DMA circular ringbuffer uses 4KB pages to prevent overrun","tags":["dma"]}]</memories>\n<checkpoint>{"summary":"DMA ringbuffer sizing verified","nextSteps":["Run HIL soak test"],"activeFiles":["src/dma.c"]}</checkpoint>',
                 },
                 finish_reason: "stop",
               },
@@ -1572,6 +1659,13 @@ test("auto-extracts memories from LLM summary, supports semantic embeddings & lo
     const st = repo.getSessionState("feat-ns", "sess-f")!;
     assert.match(st.summary, /Investigated sensor DMA framing/);
     assert.doesNotMatch(st.summary, /<memories>/);
+    assert.doesNotMatch(st.summary, /<checkpoint>/);
+
+    const [autoCp] = repo.latestCheckpoints("feat-ns", 1);
+    assert.ok(autoCp);
+    assert.equal(autoCp.summary, "DMA ringbuffer sizing verified");
+    assert.deepEqual(autoCp.nextSteps, ["Run HIL soak test"]);
+    assert.deepEqual(autoCp.activeFiles, ["src/dma.c"]);
 
     // 4. Verify /stateful/overview returns recentLogs & UI HTML contains logs tab & config inputs
     const ovRes = await fetch(`http://127.0.0.1:${proxyPort}/stateful/overview?namespace=feat-ns`);

@@ -239,10 +239,103 @@ export function isScaffoldingUserMessage(text: string): boolean {
   );
 }
 
+const ERROR_ANCHOR_RE =
+  /\b(FATAL EXCEPTION|AndroidRuntime|Shutting down VM|Caused by:|Traceback|panic:|AssertionError|Segmentation fault|OutOfMemoryError|BUILD FAILED|FAILURE:|Exception:|Error:|ERROR|FAILED)\b/;
+
+/**
+ * Compacts oversized tool outputs while preserving head context, high-signal
+ * error/stack-trace blocks in the middle, and tail lines.
+ */
+export function compactOldToolOutput(text: string, maxChars: number): string {
+  const clean = text.trim();
+  if (clean.length <= maxChars) return clean;
+  if (maxChars <= 120) return truncateHeadTail(clean, maxChars, 0.35);
+
+  const lines = clean.split(/\r?\n/);
+  if (lines.length < 4) {
+    return truncateHeadTail(clean, maxChars, 0.35);
+  }
+
+  let anchorIdx = -1;
+  for (let i = 0; i < lines.length; i += 1) {
+    if (ERROR_ANCHOR_RE.test(lines[i])) {
+      anchorIdx = i;
+      break;
+    }
+  }
+  if (anchorIdx === -1) {
+    return truncateHeadTail(clean, maxChars, 0.35);
+  }
+
+  const selected = new Set<number>();
+  const headBudget = Math.floor(maxChars * 0.18);
+  const errorBudget = Math.floor(maxChars * 0.55);
+  const tailBudget = Math.max(80, Math.floor(maxChars * 0.2));
+
+  let headUsed = 0;
+  for (let i = 0; i < lines.length; i += 1) {
+    const cost = lines[i].length + 1;
+    if (selected.size > 0 && headUsed + cost > headBudget) break;
+    if (cost > headBudget && selected.size === 0) break;
+    selected.add(i);
+    headUsed += cost;
+  }
+
+  let errUsed = 0;
+  const errStart = Math.max(0, anchorIdx - 1);
+  for (let i = errStart; i < lines.length; i += 1) {
+    if (selected.has(i)) continue;
+    const cost = lines[i].length + 1;
+    if (errUsed > 0 && errUsed + cost > errorBudget) break;
+    if (cost > errorBudget && errUsed === 0) break;
+    selected.add(i);
+    errUsed += cost;
+  }
+
+  let tailUsed = 0;
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    if (selected.has(i)) continue;
+    const cost = lines[i].length + 1;
+    if (tailUsed > 0 && tailUsed + cost > tailBudget) break;
+    if (cost > tailBudget && tailUsed === 0) break;
+    selected.add(i);
+    tailUsed += cost;
+  }
+
+  if (selected.size === 0) {
+    return truncateHeadTail(clean, maxChars, 0.35);
+  }
+
+  const sorted = Array.from(selected).sort((a, b) => a - b);
+  const out: string[] = [];
+  let prev = -1;
+  for (const idx of sorted) {
+    if (prev !== -1 && idx > prev + 1) {
+      let omittedChars = 0;
+      for (let g = prev + 1; g < idx; g += 1) {
+        omittedChars += lines[g].length + 1;
+      }
+      out.push(`... [omitted ${omittedChars} chars] ...`);
+    }
+    out.push(lines[idx]);
+    prev = idx;
+  }
+  if (prev < lines.length - 1) {
+    let omittedChars = 0;
+    for (let g = prev + 1; g < lines.length; g += 1) {
+      omittedChars += lines[g].length + 1;
+    }
+    out.push(`... [omitted ${omittedChars} chars] ...`);
+  }
+
+  const joined = out.join("\n");
+  return joined.length <= maxChars ? joined : truncateHeadTail(joined, maxChars, 0.35);
+}
+
 /**
  * Formats an evicted turn for LLM summary refinement: skips VS Code scaffolding
- * turns, unwraps `<userRequest>` blocks, and uses head-tail truncation so long
- * boilerplate prefixes never hide the actual request or conclusion.
+ * turns, unwraps `<userRequest>` blocks, and uses head-tail / error-aware compaction
+ * so boilerplate prefixes never hide the actual request, stack traces, or details.
  */
 export function formatTurnForSummaryPrompt(turn: {
   seq: number;
@@ -253,7 +346,7 @@ export function formatTurnForSummaryPrompt(turn: {
   if (turn.role === "user") {
     const userReq = extractUserRequestText(raw);
     if (userReq) {
-      const cleanReq = truncateHeadTail(userReq.replace(/\s+/g, " "), 700);
+      const cleanReq = truncateHeadTail(userReq.replace(/\s+/g, " "), 800);
       return `[#${turn.seq} user] ${cleanReq}`;
     }
     if (isScaffoldingUserMessage(raw)) {
@@ -261,12 +354,18 @@ export function formatTurnForSummaryPrompt(turn: {
     }
     const cleanUser = raw.replace(/\s+/g, " ").trim();
     if (!cleanUser) return null;
-    return `[#${turn.seq} user] ${truncateHeadTail(cleanUser, 700)}`;
+    return `[#${turn.seq} user] ${truncateHeadTail(cleanUser, 800)}`;
+  }
+
+  if (turn.role === "tool") {
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    return `[#${turn.seq} tool] ${compactOldToolOutput(trimmed, 750)}`;
   }
 
   const normalized = raw.replace(/\s+/g, " ").trim();
   if (!normalized) return null;
-  const maxChars = turn.role === "assistant" ? 600 : 450;
+  const maxChars = turn.role === "assistant" ? 800 : 500;
   return `[#${turn.seq} ${turn.role}] ${truncateHeadTail(normalized, maxChars)}`;
 }
 

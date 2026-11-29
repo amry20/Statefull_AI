@@ -3,6 +3,7 @@ import { URL } from "node:url";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import {
   compactEvictedTurns,
+  compactOldToolOutput,
   estimateTokens,
   extractKeywordsForSearch,
   extractUserRequestText,
@@ -80,7 +81,7 @@ const DEFAULT_RECENT_TOKEN_BUDGET = 4200;
 const DEFAULT_PASSTHROUGH_TOKEN_BUDGET = 4800;
 const DEFAULT_CONTEXT_TOKEN_BUDGET = 1800;
 const DEFAULT_MAX_SUMMARY_CHARS = 2800;
-const DEFAULT_MAX_OLD_TOOL_CHARS = 3500;
+const DEFAULT_MAX_OLD_TOOL_CHARS = 4500;
 const DEFAULT_TIMEOUT_MS = 180_000;
 const DEFAULT_MAX_TOOLS = 32;
 const DEFAULT_MIN_TOOLS_TO_FILTER = 20;
@@ -191,7 +192,7 @@ function extractOpenAIMessageText(msg: any): string {
     const calls = msg.tool_calls.map((tc: any) => {
       const name = tc?.function?.name ?? tc?.name ?? "tool";
       const args = tc?.function?.arguments ?? "";
-      return `call:${name}(${truncateChars(String(args), 200)})`;
+      return `call:${name}(${truncateChars(String(args), 450)})`;
     });
     parts.push(calls.join(" "));
   }
@@ -237,7 +238,7 @@ function extractAnthropicMessageText(msg: any): string {
         parts.push(`[thinking] ${truncateChars(block.thinking, 200)}`);
       } else if (block.type === "tool_use") {
         parts.push(
-          `call:${block.name ?? "tool"}(${truncateChars(JSON.stringify(block.input ?? {}), 200)})`,
+          `call:${block.name ?? "tool"}(${truncateChars(JSON.stringify(block.input ?? {}), 450)})`,
         );
       } else if (block.type === "tool_result") {
         const resText =
@@ -395,7 +396,7 @@ function capOldOpenAIToolOutputs(recentMessages: any[], maxOldToolChars: number)
     ) {
       return {
         ...msg,
-        content: truncateChars(msg.content, maxOldToolChars),
+        content: compactOldToolOutput(msg.content, maxOldToolChars),
       };
     }
     return msg;
@@ -416,7 +417,7 @@ function capOldAnthropicToolOutputs(recentMessages: any[], maxOldToolChars: numb
         changed = true;
         return {
           ...block,
-          content: truncateChars(block.content, maxOldToolChars),
+          content: compactOldToolOutput(block.content, maxOldToolChars),
         };
       }
       return block;
@@ -576,39 +577,79 @@ function appendActiveRequestToContext(
 }
 
 function detectToolLoopWarning(messages: any[], format: ToolFormat): string {
-  const counts = new Map<string, number>();
-  for (const msg of messages) {
+  // Scope to current active user turn so normal multi-turn tool chains don't accumulate.
+  let turnStartIdx = -1;
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const msg = messages[i];
+    if (!msg || typeof msg !== "object") continue;
+    if (String(msg.role) !== "user") continue;
+    if (format === "anthropic" && hasAnthropicBlockType(msg, "tool_result")) continue;
+    turnStartIdx = i;
+    break;
+  }
+  const activeSlice = turnStartIdx >= 0 ? messages.slice(turnStartIdx + 1) : messages;
+
+  const nameCounts = new Map<string, number>();
+  const exactCounts = new Map<string, { name: string; count: number }>();
+
+  const recordCall = (rawName: unknown, rawArgs: unknown): void => {
+    if (typeof rawName !== "string" || !rawName.trim()) return;
+    const name = rawName.trim();
+    nameCounts.set(name, (nameCounts.get(name) ?? 0) + 1);
+    const normArgs =
+      typeof rawArgs === "string"
+        ? rawArgs.replace(/\s+/g, " ").trim()
+        : JSON.stringify(rawArgs ?? {});
+    const key = `${name}\0${normArgs}`;
+    const prev = exactCounts.get(key);
+    if (prev) {
+      prev.count += 1;
+    } else {
+      exactCounts.set(key, { name, count: 1 });
+    }
+  };
+
+  for (const msg of activeSlice) {
     if (!msg || typeof msg !== "object") continue;
     if (format === "openai-chat" && Array.isArray(msg.tool_calls)) {
       for (const tc of msg.tool_calls) {
-        const name = tc?.function?.name ?? tc?.name;
-        if (typeof name === "string" && name.trim()) {
-          counts.set(name.trim(), (counts.get(name.trim()) ?? 0) + 1);
-        }
+        recordCall(tc?.function?.name ?? tc?.name, tc?.function?.arguments ?? tc?.arguments ?? "");
       }
     } else if (format === "anthropic" && Array.isArray(msg.content)) {
       for (const block of msg.content) {
-        if (block?.type === "tool_use" && typeof block.name === "string" && block.name.trim()) {
-          counts.set(block.name.trim(), (counts.get(block.name.trim()) ?? 0) + 1);
+        if (block?.type === "tool_use") {
+          recordCall(block.name, block.input ?? {});
         }
       }
     } else if (format === "openai-responses") {
-      if (msg.type === "function_call" && typeof msg.name === "string" && msg.name.trim()) {
-        counts.set(msg.name.trim(), (counts.get(msg.name.trim()) ?? 0) + 1);
+      if (msg.type === "function_call") {
+        recordCall(msg.name, msg.arguments ?? {});
       }
     }
   }
 
+  let topExactName = "";
+  let topExactCount = 0;
+  for (const entry of exactCounts.values()) {
+    if (entry.count > topExactCount) {
+      topExactName = entry.name;
+      topExactCount = entry.count;
+    }
+  }
+  if (topExactCount >= 3) {
+    return `[Loop Guard] You called "${topExactName}" with identical arguments ${topExactCount} times in this turn. Stop repeating the exact same call, check previous outputs, and move forward or answer the user directly.`;
+  }
+
   let topTool = "";
   let topCount = 0;
-  for (const [name, count] of counts.entries()) {
+  for (const [name, count] of nameCounts.entries()) {
     if (count > topCount) {
       topTool = name;
       topCount = count;
     }
   }
-  if (topCount < 4) return "";
-  return `[Loop Guard] You called "${topTool}" ${topCount} times in recent steps. Stop repeating broad file/DB inspections, synthesize what you already observed, and answer the user directly unless one specific missing detail blocks you.`;
+  if (topCount < 8) return "";
+  return `[Loop Guard] You called "${topTool}" ${topCount} times in this turn. Batch remaining commands or synthesize what you already observed before running more probes.`;
 }
 
 function joinContextSections(...sections: string[]): string {
@@ -826,6 +867,58 @@ function parseExtractedMemories(rawText: string): {
   return { cleanSummary, extracted };
 }
 
+function parseExtractedCheckpoint(rawText: string): {
+  cleanSummary: string;
+  checkpoint: {
+    summary: string;
+    nextSteps?: string[];
+    activeFiles?: string[];
+    blockers?: string[];
+  } | null;
+} {
+  const match = rawText.match(/<checkpoint>([\s\S]*?)<\/checkpoint>/i);
+  if (!match) {
+    return { cleanSummary: rawText.trim(), checkpoint: null };
+  }
+  const cleanSummary = rawText.replace(/<checkpoint>[\s\S]*?<\/checkpoint>/gi, "").trim();
+  let jsonBody = match[1].trim();
+  jsonBody = jsonBody.replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/i, "").trim();
+
+  try {
+    const parsed = JSON.parse(jsonBody);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      const summary = typeof parsed.summary === "string" ? parsed.summary.trim() : "";
+      if (summary.length >= 12) {
+        const cleanList = (arr: unknown, max: number): string[] | undefined => {
+          if (!Array.isArray(arr)) return undefined;
+          const items = arr
+            .filter((v): v is string => typeof v === "string" && v.trim().length > 0)
+            .map((v) => truncateChars(v.trim(), 240))
+            .slice(0, max);
+          return items.length > 0 ? items : undefined;
+        };
+        const nextSteps = cleanList(parsed.nextSteps, 6);
+        const activeFiles = cleanList(parsed.activeFiles, 10);
+        const blockers = cleanList(parsed.blockers, 5);
+        if (nextSteps || activeFiles || blockers) {
+          return {
+            cleanSummary,
+            checkpoint: {
+              summary: truncateChars(summary, 500),
+              nextSteps,
+              activeFiles,
+              blockers,
+            },
+          };
+        }
+      }
+    }
+  } catch {
+    // Ignore invalid JSON from LLM
+  }
+  return { cleanSummary, checkpoint: null };
+}
+
 function extractSummaryResponseText(data: any): string {
   const msgContent = data?.choices?.[0]?.message?.content;
   if (typeof msgContent === "string" && msgContent.trim()) {
@@ -884,11 +977,12 @@ function scheduleBackgroundSummaryRefinement(options: {
 
   const promptLines = [
     "Merge the previous session summary and newly evicted turns into a dense factual engineering digest (<= 450 words).",
-    "Preserve exact file paths, function/symbol names, decisions, errors, and current goal. Ignore generic IDE/editor persona boilerplate and omit meta-commentary about missing details.",
+    "Preserve exact file paths, line numbers, function/class signatures, concrete parameters (e.g. coordinates, commands, flags, APK/package version codes/names), stack traces/errors, decisions, and current goal. Ignore generic IDE/editor persona boilerplate and omit meta-commentary about missing details.",
   ];
   if (options.autoExtractMemories) {
     promptLines.push(
-      'If the newly evicted turns contain durable technical facts, architectural decisions, user preferences, or solved errors worth remembering across sessions, optionally append ONE block at the very end: <memories>[{"type":"decision","key":"short-slug","content":"concise fact","tags":["tag"]}]</memories> (max 5 items; valid types: fact, preference, decision, goal, learning, error, instruction). Omit <memories> if nothing durable.',
+      'If the newly evicted turns contain durable technical facts, architectural decisions, user preferences, concrete version numbers/device configs, or solved errors worth remembering across sessions, optionally append ONE block at the very end: <memories>[{"type":"decision","key":"short-slug","content":"concise fact","tags":["tag"]}]</memories> (max 5 items; valid types: fact, preference, decision, goal, learning, error, instruction). Omit <memories> if nothing durable.',
+      'If there is clear active engineering work with concrete files, next steps, or blockers, optionally also append ONE handoff block: <checkpoint>{"summary":"1-2 sentence current state","nextSteps":["next step"],"activeFiles":["path"],"blockers":["blocker if any"]}</checkpoint>. Omit <checkpoint> if trivial.',
     );
   }
   promptLines.push(
@@ -956,10 +1050,30 @@ function scheduleBackgroundSummaryRefinement(options: {
       const data = (await res.json()) as any;
       const refinedRaw = extractSummaryResponseText(data);
       if (refinedRaw) {
+        const parsedCp = options.autoExtractMemories
+          ? parseExtractedCheckpoint(refinedRaw)
+          : { cleanSummary: refinedRaw.trim(), checkpoint: null };
         const parsedExtract = options.autoExtractMemories
-          ? parseExtractedMemories(refinedRaw)
-          : { cleanSummary: refinedRaw.trim(), extracted: [] };
+          ? parseExtractedMemories(parsedCp.cleanSummary)
+          : { cleanSummary: parsedCp.cleanSummary, extracted: [] };
         const refined = parsedExtract.cleanSummary || options.currentSummary || "";
+
+        if (parsedCp.checkpoint) {
+          try {
+            const [latestCp] = options.repository.latestCheckpoints(options.namespace, 1);
+            if (!latestCp || latestCp.summary !== parsedCp.checkpoint.summary) {
+              options.repository.saveCheckpoint({
+                namespace: options.namespace,
+                summary: parsedCp.checkpoint.summary,
+                nextSteps: parsedCp.checkpoint.nextSteps,
+                activeFiles: parsedCp.checkpoint.activeFiles,
+                blockers: parsedCp.checkpoint.blockers,
+              });
+            }
+          } catch {
+            // Ignore auto-checkpoint persistence failure
+          }
+        }
 
         if (parsedExtract.extracted.length > 0) {
           let storedCount = 0;

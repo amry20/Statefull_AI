@@ -2399,7 +2399,7 @@ export class MemoryRepository {
       }
     }
 
-    const memoryLimit = input.memoryLimit ?? 6;
+    const memoryLimit = input.memoryLimit ?? 8;
     const ftsMemories = this.recall(input.namespace, searchQuery, memoryLimit);
     const mergedMap = new Map<number, MemoryRecord>();
     for (const mem of ftsMemories) {
@@ -2424,14 +2424,14 @@ export class MemoryRepository {
       const memLines = ["[Relevant Memories]"];
       for (const mem of memories) {
         const prefix = mem.key ? `${mem.type}:${mem.key}` : mem.type;
-        memLines.push(`- [${prefix}] ${truncateChars(mem.content, 240)}`);
+        memLines.push(`- [${prefix}] ${truncateChars(mem.content, 360)}`);
       }
       if (pushSection(memLines.join("\n"))) {
         memoriesCount = memories.length;
       }
     }
 
-    const turnLimit = input.turnLimit ?? 5;
+    const turnLimit = input.turnLimit ?? 6;
     const turns = this.searchTurns(input.namespace, searchQuery, {
       sessionId: input.sessionId,
       maxSeqExclusive: input.excludeTurnSeqFrom,
@@ -2457,7 +2457,7 @@ export class MemoryRepository {
             ? `#${turn.seq} ${turn.role} | prev-session`
             : `#${turn.seq} ${turn.role}`;
         turnLines.push(
-          `- [${label}] ${extractQueryFocusedSnippet(turn.contentText, input.query, 560)}`,
+          `- [${label}] ${extractQueryFocusedSnippet(turn.contentText, input.query, 700)}`,
         );
       }
       if (pushSection(turnLines.join("\n"))) {
