@@ -1647,10 +1647,18 @@ export class MemoryRepository {
           .run(input.namespace, input.sessionId, matchPrefix);
 
         const state = this.getSessionState(input.namespace, input.sessionId);
-        if (state && state.lastCompactedSeq >= matchPrefix) {
+        if (state && input.messages.length === 0) {
           this.db
             .prepare(
-              "UPDATE session_states SET summary = '', last_compacted_seq = -1, updated_at = ? WHERE namespace = ? AND session_id = ?",
+              "UPDATE session_states SET summary = '', last_compacted_seq = -1, summary_source = 'heuristic', summary_refined_at = NULL, summary_error = NULL, updated_at = ? WHERE namespace = ? AND session_id = ?",
+            )
+            .run(new Date().toISOString(), input.namespace, input.sessionId);
+        } else if (state && state.lastCompactedSeq >= matchPrefix) {
+          // Preserve accumulated rolling summary when client trims/edits earlier turns;
+          // only rewind last_compacted_seq so newly aligned turns can compact cleanly.
+          this.db
+            .prepare(
+              "UPDATE session_states SET last_compacted_seq = -1, updated_at = ? WHERE namespace = ? AND session_id = ?",
             )
             .run(new Date().toISOString(), input.namespace, input.sessionId);
         }

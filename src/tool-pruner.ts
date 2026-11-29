@@ -87,6 +87,49 @@ const BILINGUAL_INTENT_RULES: Array<{ pattern: RegExp; expansion: string }> = [
     pattern: /\b(sqz|berkas|direktori|folder|grep|patch)\b/i,
     expansion: "sqz grep read search",
   },
+  {
+    pattern: /\b(notebook|jupyter|ipynb|cell)\b/i,
+    expansion: "ide-notebook jupyter notebook",
+  },
+  {
+    pattern: /\b(webpage|website|url|fetch|http|https|browsing)\b/i,
+    expansion: "ide-web fetch webpage browser",
+  },
+  {
+    pattern: /\b(git|commit|diff|branch|pull\s*request|changed\s*files)\b/i,
+    expansion: "ide-git git diff changed",
+  },
+  {
+    pattern: /\b(test|unit\s*test|pytest|jest|vitest|coverage|test\s*failure)\b/i,
+    expansion: "ide-test test failure",
+  },
+  {
+    pattern: /\b(extension|ekstensi|workspace|vscode\s*api)\b/i,
+    expansion: "ide-vscode extension workspace",
+  },
+];
+
+const IDE_DYNAMIC_GROUP_RULES: Array<{ group: string; pattern: RegExp }> = [
+  {
+    group: "ide-notebook",
+    pattern: /^(?:copilot_)?(?:.*notebook.*|create_new_jupyter.*)$/i,
+  },
+  {
+    group: "ide-web",
+    pattern: /^(?:fetch_webpage|open_browser_page|open_simple_browser|web_search|search_web|browser_.+)$/i,
+  },
+  {
+    group: "ide-git",
+    pattern: /^(?:git_diff|git_status|git_log|git_commit|get_changed_files|create_pull_request|github_.+)$/i,
+  },
+  {
+    group: "ide-test",
+    pattern: /^(?:run_tests|get_test_failures|test_failure|debug_test.*)$/i,
+  },
+  {
+    group: "ide-vscode",
+    pattern: /^(?:install_extension|run_vscode_command|create_new_workspace|get_vscode_api)$/i,
+  },
 ];
 
 export function extractForcedToolName(
@@ -184,6 +227,16 @@ export function detectToolGroup(toolName: string): {
     };
   }
 
+  for (const rule of IDE_DYNAMIC_GROUP_RULES) {
+    if (rule.pattern.test(toolName)) {
+      return {
+        isMcp: true,
+        group: rule.group,
+        shortName: toolName,
+      };
+    }
+  }
+
   return {
     isMcp: false,
     group: "core",
@@ -259,10 +312,12 @@ function matchesAlwaysKeep(
   name: string,
   shortName: string,
   patterns: string[],
+  group = "",
 ): boolean {
   if (patterns.length === 0) return false;
   const loweredName = name.toLowerCase();
   const loweredShort = shortName.toLowerCase();
+  const loweredGroup = group.toLowerCase();
   for (const raw of patterns) {
     const pat = raw.trim().toLowerCase();
     if (!pat) continue;
@@ -270,7 +325,12 @@ function matchesAlwaysKeep(
       loweredName === pat ||
       loweredName.startsWith(pat) ||
       loweredShort === pat ||
-      loweredShort.startsWith(pat)
+      loweredShort.startsWith(pat) ||
+      (loweredGroup &&
+        loweredGroup !== "core" &&
+        (loweredGroup === pat ||
+          loweredGroup.startsWith(pat) ||
+          (loweredGroup.length >= 6 && pat.startsWith(loweredGroup))))
     ) {
       return true;
     }
@@ -421,6 +481,7 @@ export function pruneToolsForRequest(input: PruneToolsInput): PruneToolsResult {
       meta.name,
       meta.shortName,
       config.alwaysKeepPatterns,
+      meta.group,
     );
     const isUsedInHistory = usedToolNames.has(meta.name);
     const isUsed = llmToolsDecisionRan

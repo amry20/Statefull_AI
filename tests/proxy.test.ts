@@ -7,6 +7,7 @@ import { MemoryRepository } from "../src/memory.js";
 import {
   buildUpstreamUrl,
   createStatefulProxyServer,
+  findSafeOpenAICutIndex,
   parseProxyRoute,
 } from "../src/proxy.js";
 
@@ -2647,6 +2648,664 @@ test("Upstream pre-header socket drop retries once transparently and exposes cau
     assert.equal(r2.status, 502);
     const data2 = (await r2.json()) as any;
     assert.match(data2.error.message, /Stateful Context Proxy error: fetch failed \(/);
+  } finally {
+    await proxy.close();
+    await closeServer(mockUpstream);
+    repo.close();
+  }
+});
+
+test("findSafeOpenAICutIndex caps kept messages under large token budgets", () => {
+  const messages = Array.from({ length: 50 }, (_, i) => ({
+    role: i % 2 === 0 ? "user" : "assistant",
+    content: `short message ${i}`,
+  }));
+  const normalized = messages.map((m, i) => ({
+    role: m.role,
+    contentText: m.content,
+    msgHash: `h${i}`,
+    tokenEst: 10,
+    rawJson: JSON.stringify(m),
+  }));
+
+  const cutIdx = findSafeOpenAICutIndex(messages, normalized, 8, 50000);
+  // maxRecent = max(8 * 2, 8 + 8) = 16 -> 50 - 16 = 34
+  assert.equal(cutIdx, 34);
+  assert.equal(messages.length - cutIdx, 16);
+});
+
+test("AI retrieval query expansion enriches compacted context_pack with helper keywords", async () => {
+  const repo = new MemoryRepository(":memory:");
+  let helperCalls = 0;
+  let capturedMainBody: any = null;
+
+  repo.remember({
+    namespace: "ret-ns",
+    key: "adc-drift",
+    type: "decision",
+    content: "Guralp ADC calibration_offset_mv fixed by halving PGA gain register",
+    tags: ["calibration", "sensor"],
+  });
+
+  const mockUpstream = http.createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(Buffer.from(chunk));
+    const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+
+    if (body.model === "helper-mini") {
+      helperCalls += 1;
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                role: "assistant",
+                content: "calibration_offset_mv Guralp ADC gain",
+              },
+            },
+          ],
+        }),
+      );
+      return;
+    }
+
+    capturedMainBody = body;
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(
+      JSON.stringify({
+        choices: [{ message: { role: "assistant", content: "Checked ADC gain." } }],
+      }),
+    );
+  });
+
+  const upstreamPort = await startServer(mockUpstream);
+  const proxy = createStatefulProxyServer(repo, {
+    upstream: `http://127.0.0.1:${upstreamPort}/v1`,
+    defaultNamespace: "ret-ns",
+    recentMessages: 2,
+    recentTokenBudget: 80,
+    passThroughTokenBudget: 100,
+    contextTokenBudget: 1200,
+    summaryModel: "helper-mini",
+    llmDynamicTools: false,
+    llmRetrieval: true,
+    rewriteUserPrompt: false,
+  });
+  const proxyPort = await startServer(proxy.server);
+
+  try {
+    const messages = [
+      { role: "user", content: "Earlier unrelated discussion about UI button colors ".repeat(8) },
+      { role: "assistant", content: "Sure, updated CSS theme colors ".repeat(8) },
+      { role: "user", content: "Another unrelated topic about Docker build cache ".repeat(8) },
+      { role: "assistant", content: "Cleared Docker layer cache ".repeat(8) },
+      { role: "user", content: "Tolong cek masalah pembacaan sensor yang melenceng kemarin" },
+    ];
+
+    const res = await fetch(`http://127.0.0.1:${proxyPort}/ns/ret-ns/s/sess-ret/v1/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: "main-model", messages }),
+    });
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get("x-stateful-mode"), "compacted");
+    assert.equal(res.headers.get("x-stateful-retrieval-ai"), "used");
+    assert.ok(helperCalls >= 1);
+    const sysContent = String(capturedMainBody?.messages?.[0]?.content ?? "");
+    assert.match(sysContent, /calibration_offset_mv/);
+  } finally {
+    await proxy.close();
+    await closeServer(mockUpstream);
+    repo.close();
+  }
+});
+
+test("Dynamic tools prunes specialized IDE tools on generic coding and unlocks on intent", async () => {
+  const { pruneToolsForRequest } = await import("../src/tool-pruner.js");
+  const coreNames = ["read_file", "edit_file", "grep_search", "run_in_terminal"];
+  const specializedIde = [
+    "edit_notebook_file",
+    "run_notebook_cell",
+    "fetch_webpage",
+    "open_browser_page",
+    "git_diff",
+    "get_changed_files",
+    "run_tests",
+    "install_extension",
+    "get_vscode_api",
+  ];
+  const mcpFiller = Array.from({ length: 12 }, (_, i) => `mcp_extra_tool_${i}`);
+  const tools = [...coreNames, ...specializedIde, ...mcpFiller].map((name) => ({
+    type: "function",
+    function: {
+      name,
+      description: `Tool ${name}`,
+      parameters: { type: "object", properties: {} },
+    },
+  }));
+
+  const cfg = {
+    enabled: true,
+    maxTools: 24,
+    minToolsToFilter: 10,
+    minToolsTokenThreshold: 200,
+    toolTtlRequests: 4,
+    alwaysKeepPatterns: [],
+  };
+
+  const genericRes = pruneToolsForRequest({
+    tools,
+    format: "openai-chat",
+    query: "Perbaiki bug di src/proxy.ts",
+    contextText: "",
+    usedToolNames: new Set(),
+    forcedToolName: null,
+    stickyToolNames: [],
+    config: cfg,
+  });
+  const genericNames = genericRes.tools.map((t: any) => t.function.name);
+  assert.equal(genericRes.pruned, true);
+  assert.ok(genericNames.includes("read_file"));
+  assert.ok(genericNames.includes("edit_file"));
+  assert.ok(!genericNames.includes("edit_notebook_file"));
+  assert.ok(!genericNames.includes("fetch_webpage"));
+  assert.ok(!genericNames.includes("install_extension"));
+
+  // Notebook intent prompt: ide-notebook unlocks while other specialized IDE tools stay pruned
+  const nbRes = pruneToolsForRequest({
+    tools,
+    format: "openai-chat",
+    query: "Tolong cek cell di notebook ipynb ini",
+    contextText: "",
+    usedToolNames: new Set(),
+    forcedToolName: null,
+    stickyToolNames: [],
+    config: cfg,
+  });
+  const nbNames = nbRes.tools.map((t: any) => t.function.name);
+  assert.ok(nbNames.includes("edit_notebook_file"));
+  assert.ok(nbNames.includes("run_notebook_cell"));
+  assert.ok(!nbNames.includes("fetch_webpage"));
+  assert.ok(!nbNames.includes("install_extension"));
+});
+
+test("ignores <conversation-summary> scaffolding, preserves LLM narrative, and deduplicates parallel tool outputs", async () => {
+  const { compactEvictedTurns, isScaffoldingUserMessage } = await import("../src/compactor.js");
+
+  const convSummaryMsg = `<conversation-summary>\n1. Conversation Overview:\n- Primary Objectives: Old stale APK build task\n</conversation-summary>`;
+  assert.equal(isScaffoldingUserMessage(convSummaryMsg), true);
+
+  const existingSummary = [
+    "Goal: Add chat background wallpaper config in AgentConfig",
+    "Files: MainActivity.kt, AgentConfig.kt",
+    "Verified that MainActivity.kt currently uses WallpaperManager for device wallpaper, while Markdown.kt handles markdown backgrounds.",
+    "Progress:",
+    "- [#1] user: Inspect AgentConfig.kt",
+  ].join("\n");
+
+  const manyToolTurns = [
+    { seq: 2, role: "user", contentText: convSummaryMsg },
+    ...Array.from({ length: 16 }, (_, idx) => ({
+      seq: idx + 3,
+      role: "tool",
+      contentText: `[tool_call_id=tc_${idx}] Read line ${idx} of ChatViewModel.kt with extra details ${"x".repeat(120)}`,
+    })),
+  ];
+
+  const merged = compactEvictedTurns(existingSummary, manyToolTurns, 1400);
+  assert.match(merged, /^Goal: Add chat background wallpaper config in AgentConfig/m);
+  assert.doesNotMatch(merged, /Old stale APK build task/);
+  assert.match(merged, /WallpaperManager for device wallpaper/);
+
+  // Duplicate large tool outputs in the same batch are deduplicated
+  const repo = new MemoryRepository(":memory:");
+  let capturedBody: any = null;
+  const mockUpstream = http.createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(Buffer.from(chunk));
+    capturedBody = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ choices: [{ message: { role: "assistant", content: "OK" } }] }));
+  });
+  const upstreamPort = await startServer(mockUpstream);
+  const proxy = createStatefulProxyServer(repo, {
+    upstream: `http://127.0.0.1:${upstreamPort}/v1`,
+    recentMessages: 8,
+    passThroughTokenBudget: 99999,
+    dynamicTools: false,
+  });
+  const proxyPort = await startServer(proxy.server);
+
+  try {
+    const bigFile = "package com.example.aiagent\n" + "val x = 1\n".repeat(120);
+    const res = await fetch(`http://127.0.0.1:${proxyPort}/ns/dup-ns/s/sess-dup/v1/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        model: "gpt-4.1",
+        messages: [
+          { role: "user", content: "Read MainActivity.kt" },
+          {
+            role: "assistant",
+            content: "",
+            tool_calls: [
+              { id: "c1", type: "function", function: { name: "read_file", arguments: "{}" } },
+              { id: "c2", type: "function", function: { name: "read_file", arguments: "{}" } },
+              { id: "c3", type: "function", function: { name: "read_file", arguments: "{}" } },
+            ],
+          },
+          { role: "tool", tool_call_id: "c1", content: bigFile },
+          { role: "tool", tool_call_id: "c2", content: bigFile },
+          { role: "tool", tool_call_id: "c3", content: bigFile },
+        ],
+      }),
+    });
+    assert.equal(res.status, 200);
+    const sentToolMsgs = (capturedBody?.messages ?? []).filter((m: any) => m.role === "tool");
+    assert.equal(sentToolMsgs.length, 3);
+    assert.match(sentToolMsgs[0].content, /^\[Duplicate tool output identical to newer tool_call_id=c3/);
+    assert.match(sentToolMsgs[1].content, /^\[Duplicate tool output identical to newer tool_call_id=c3/);
+    assert.equal(sentToolMsgs[2].content, bigFile);
+  } finally {
+    await proxy.close();
+    await closeServer(mockUpstream);
+    repo.close();
+  }
+});
+
+test("Try Again preserves prior substantive userRequest in active context", async () => {
+  const repo = new MemoryRepository(":memory:");
+  let capturedBody: any = null;
+  const mockUpstream = http.createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(Buffer.from(chunk));
+    capturedBody = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ choices: [{ message: { role: "assistant", content: "OK" } }] }));
+  });
+  const upstreamPort = await startServer(mockUpstream);
+  const proxy = createStatefulProxyServer(repo, {
+    upstream: `http://127.0.0.1:${upstreamPort}/v1`,
+    recentMessages: 2,
+    recentTokenBudget: 120,
+    passThroughTokenBudget: 100,
+    dynamicTools: false,
+  });
+  const proxyPort = await startServer(proxy.server);
+
+  try {
+    const res = await fetch(`http://127.0.0.1:${proxyPort}/ns/retry-goal/s/sess-rg/v1/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        model: "gpt-4.1",
+        messages: [
+          {
+            role: "user",
+            content: "<userRequest>\nTambahkan config background wallpaper di chat AI\n</userRequest>",
+          },
+          { role: "assistant", content: "Checking MainActivity.kt ".repeat(15) },
+          { role: "assistant", content: "Checking ChatViewModel.kt ".repeat(15) },
+          { role: "user", content: "<userRequest>\nTry Again\n</userRequest>" },
+        ],
+      }),
+    });
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get("x-stateful-mode"), "compacted");
+    const sys = String(capturedBody?.messages?.[0]?.content ?? "");
+    assert.match(sys, /Tambahkan config background wallpaper di chat AI/);
+  } finally {
+    await proxy.close();
+    await closeServer(mockUpstream);
+    repo.close();
+  }
+});
+
+test("Loop Guard reports read_file line ranges and appends warning to trailing tool output", async () => {
+  const repo = new MemoryRepository(":memory:");
+  let capturedBody: any = null;
+  const mockUpstream = http.createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(Buffer.from(chunk));
+    capturedBody = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ choices: [{ message: { role: "assistant", content: "OK" } }] }));
+  });
+  const upstreamPort = await startServer(mockUpstream);
+  const proxy = createStatefulProxyServer(repo, {
+    upstream: `http://127.0.0.1:${upstreamPort}/v1`,
+    recentMessages: 4,
+    recentTokenBudget: 80,
+    passThroughTokenBudget: 100,
+    dynamicTools: false,
+  });
+  const proxyPort = await startServer(proxy.server);
+
+  try {
+    const messages: any[] = [
+      { role: "user", content: "Fix wallpaper config in MainActivity.kt" },
+    ];
+    for (const [s, e] of [[1, 100], [101, 200], [201, 300], [301, 400]]) {
+      const id = `tc_${s}`;
+      messages.push({
+        role: "assistant",
+        content: "",
+        tool_calls: [
+          {
+            id,
+            type: "function",
+            function: {
+              name: "read_file",
+              arguments: JSON.stringify({ filePath: "app/MainActivity.kt", startLine: s, endLine: e }),
+            },
+          },
+        ],
+      });
+      messages.push({
+        role: "tool",
+        tool_call_id: id,
+        content: `lines ${s}-${e} ` + "code ".repeat(20),
+      });
+    }
+
+    const res = await fetch(`http://127.0.0.1:${proxyPort}/ns/loop-tail/s/sess-lt/v1/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: "gpt-4.1", messages }),
+    });
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get("x-stateful-mode"), "compacted");
+    const sentMsgs = capturedBody?.messages ?? [];
+    const sys = String(sentMsgs[0]?.content ?? "");
+    const lastMsg = String(sentMsgs[sentMsgs.length - 1]?.content ?? "");
+    assert.match(sys, /\[Loop Guard\].*MainActivity\.kt.*ranges already read: 1-100, 101-200, 201-300, 301-400/);
+    assert.match(lastMsg, /\[Loop Guard\].*MainActivity\.kt.*1-100/);
+  } finally {
+    await proxy.close();
+    await closeServer(mockUpstream);
+    repo.close();
+  }
+});
+
+test("alwaysKeep keeps heavy-compressed, mcp-compressor, sqz, and codebase-memory even with VS Code truncated prefixes", async () => {
+  const { pruneToolsForRequest } = await import("../src/tool-pruner.js");
+  const tools = [
+    "read_file",
+    "mcp_heavy-compres_codebase-memory-mcp_get_tool_schema",
+    "mcp_mcp-compresso_sqz_get_tool_schema",
+    "mcp_sqz_sqz_read_file",
+    "mcp_codebase-memo_search_graph",
+    "mcp_freecad_create_object",
+    "mcp_freecad_run_fem_analysis",
+  ].map((name) => ({
+    type: "function",
+    function: {
+      name,
+      description: `Tool ${name}`,
+      parameters: { type: "object", properties: {} },
+    },
+  }));
+
+  const res = pruneToolsForRequest({
+    tools,
+    format: "openai-chat",
+    query: "rapikan warna tombol chat",
+    contextText: "",
+    usedToolNames: new Set(),
+    forcedToolName: null,
+    stickyToolNames: [],
+    config: {
+      enabled: true,
+      maxTools: 12,
+      minToolsToFilter: 4,
+      minToolsTokenThreshold: 50,
+      toolTtlRequests: 6,
+      alwaysKeepPatterns: ["heavy-compressed", "mcp-compressor", "sqz", "codebase-memory"],
+    },
+  });
+
+  const kept = res.tools.map((t: any) => t.function.name);
+  assert.ok(kept.includes("mcp_heavy-compres_codebase-memory-mcp_get_tool_schema"));
+  assert.ok(kept.includes("mcp_mcp-compresso_sqz_get_tool_schema"));
+  assert.ok(kept.includes("mcp_sqz_sqz_read_file"));
+  assert.ok(kept.includes("mcp_codebase-memo_search_graph"));
+  assert.equal(kept.includes("mcp_freecad_create_object"), false);
+});
+
+test("Protects last 3 read_file rounds from compaction and emits clear proxy marker on 4th", async () => {
+  const repo = new MemoryRepository(":memory:");
+  const capturedBodies: any[] = [];
+  const mockUpstream = http.createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(Buffer.from(chunk));
+    capturedBodies.push(JSON.parse(Buffer.concat(chunks).toString("utf8")));
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ choices: [{ message: { role: "assistant", content: "OK" } }] }));
+  });
+  const upstreamPort = await startServer(mockUpstream);
+  const proxy = createStatefulProxyServer(repo, {
+    upstream: `http://127.0.0.1:${upstreamPort}/v1`,
+    recentMessages: 8,
+    recentTokenBudget: 1500,
+    passThroughTokenBudget: 100,
+    maxOldToolChars: 800,
+    dynamicTools: false,
+  });
+  const proxyPort = await startServer(proxy.server);
+
+  try {
+    const filler = "earlier discussion ".repeat(110);
+    const makeChunk = (label: string) =>
+      `// chunk ${label}\n` + Array.from({ length: 28 }, (_, i) => `val line_${label}_${i} = ${i} // padding payload`).join("\n");
+
+    const chunk1 = makeChunk("1_200");
+    const chunk2 = makeChunk("200_560");
+    const chunk3 = makeChunk("560_1165");
+    const chunk4 = makeChunk("700_1000");
+
+    const baseMessages: any[] = [
+      { role: "user", content: `Setup workspace ${filler}` },
+      { role: "assistant", content: `Ready ${filler}` },
+      { role: "user", content: `Check gradle ${filler}` },
+      { role: "assistant", content: `Checked ${filler}` },
+      { role: "user", content: "Fix wallpaper config across files" },
+      { role: "assistant", content: "", tool_calls: [{ id: "r1", type: "function", function: { name: "read_file", arguments: JSON.stringify({ filePath: "File1.kt", startLine: 1, endLine: 200 }) } }] },
+      { role: "tool", tool_call_id: "r1", content: chunk1 },
+      { role: "assistant", content: "", tool_calls: [{ id: "r2", type: "function", function: { name: "read_file", arguments: JSON.stringify({ filePath: "File2.kt", startLine: 200, endLine: 560 }) } }] },
+      { role: "tool", tool_call_id: "r2", content: chunk2 },
+      { role: "assistant", content: "", tool_calls: [{ id: "r3", type: "function", function: { name: "read_file", arguments: JSON.stringify({ filePath: "File3.kt", startLine: 560, endLine: 1165 }) } }] },
+      { role: "tool", tool_call_id: "r3", content: chunk3 },
+    ];
+
+    const res3 = await fetch(`http://127.0.0.1:${proxyPort}/ns/prot3/s/sess-p3/v1/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: "gpt-4.1", messages: baseMessages }),
+    });
+    assert.equal(res3.status, 200);
+    assert.equal(res3.headers.get("x-stateful-mode"), "compacted");
+    const sent3 = capturedBodies[0].messages as any[];
+    assert.equal(sent3.find((m) => m.tool_call_id === "r1")?.content, chunk1);
+    assert.equal(sent3.find((m) => m.tool_call_id === "r2")?.content, chunk2);
+    assert.equal(sent3.find((m) => m.tool_call_id === "r3")?.content, chunk3);
+
+    const messages4 = [
+      ...baseMessages,
+      { role: "assistant", content: "", tool_calls: [{ id: "r4", type: "function", function: { name: "read_file", arguments: JSON.stringify({ filePath: "File4.kt", startLine: 700, endLine: 1000 }) } }] },
+      { role: "tool", tool_call_id: "r4", content: chunk4 },
+    ];
+    const res4 = await fetch(`http://127.0.0.1:${proxyPort}/ns/prot3/s/sess-p4/v1/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: "gpt-4.1", messages: messages4 }),
+    });
+    assert.equal(res4.status, 200);
+    const sent4 = capturedBodies[1].messages as any[];
+    const r1Sent = sent4.find((m) => m.tool_call_id === "r1")?.content ?? "";
+    assert.ok(r1Sent.length <= 800);
+    assert.match(r1Sent, /earlier tool output compacted by proxy/);
+    assert.match(r1Sent, /use grep\/search/);
+    assert.doesNotMatch(r1Sent, /\[middle truncated\]/);
+    assert.equal(sent4.find((m) => m.tool_call_id === "r2")?.content, chunk2);
+    assert.equal(sent4.find((m) => m.tool_call_id === "r3")?.content, chunk3);
+    assert.equal(sent4.find((m) => m.tool_call_id === "r4")?.content, chunk4);
+  } finally {
+    await proxy.close();
+    await closeServer(mockUpstream);
+    repo.close();
+  }
+});
+
+test("Low-token passthrough-short preserves non-duplicate tool outputs above maxOldToolChars", async () => {
+  const repo = new MemoryRepository(":memory:");
+  let capturedBody: any = null;
+  const mockUpstream = http.createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(Buffer.from(chunk));
+    capturedBody = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ choices: [{ message: { role: "assistant", content: "OK" } }] }));
+  });
+  const upstreamPort = await startServer(mockUpstream);
+  const proxy = createStatefulProxyServer(repo, {
+    upstream: `http://127.0.0.1:${upstreamPort}/v1`,
+    recentMessages: 16,
+    passThroughTokenBudget: 99999,
+    maxOldToolChars: 500,
+    dynamicTools: false,
+  });
+  const proxyPort = await startServer(proxy.server);
+
+  try {
+    const out1 = "line1\n" + "alpha ".repeat(150) + "\nend1";
+    const out2 = "line2\n" + "beta ".repeat(150) + "\nend2";
+    const out3 = "line3\n" + "gamma ".repeat(150) + "\nend3";
+    const out4 = "line4\n" + "delta ".repeat(150) + "\nend4";
+    const res = await fetch(`http://127.0.0.1:${proxyPort}/ns/pass-keep/s/sess-pk/v1/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        model: "gpt-4.1",
+        messages: [
+          { role: "user", content: "Inspect MainActivity.kt" },
+          { role: "assistant", content: "", tool_calls: [{ id: "t1", type: "function", function: { name: "read_file", arguments: "{\"offset\":1,\"limit\":50}" } }] },
+          { role: "tool", tool_call_id: "t1", content: out1 },
+          { role: "assistant", content: "", tool_calls: [{ id: "t2", type: "function", function: { name: "read_file", arguments: "{\"offset\":51,\"limit\":50}" } }] },
+          { role: "tool", tool_call_id: "t2", content: out2 },
+          { role: "assistant", content: "", tool_calls: [{ id: "t3", type: "function", function: { name: "read_file", arguments: "{\"offset\":101,\"limit\":50}" } }] },
+          { role: "tool", tool_call_id: "t3", content: out3 },
+          { role: "assistant", content: "", tool_calls: [{ id: "t4", type: "function", function: { name: "read_file", arguments: "{\"offset\":151,\"limit\":50}" } }] },
+          { role: "tool", tool_call_id: "t4", content: out4 },
+        ],
+      }),
+    });
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get("x-stateful-mode"), "passthrough-short");
+    const sentMsgs = capturedBody?.messages ?? [];
+    assert.equal(sentMsgs.find((m: any) => m.tool_call_id === "t1")?.content, out1);
+    assert.equal(sentMsgs.find((m: any) => m.tool_call_id === "t2")?.content, out2);
+    assert.equal(sentMsgs.find((m: any) => m.tool_call_id === "t3")?.content, out3);
+    assert.equal(sentMsgs.find((m: any) => m.tool_call_id === "t4")?.content, out4);
+  } finally {
+    await proxy.close();
+    await closeServer(mockUpstream);
+    repo.close();
+  }
+});
+
+test("Passthrough-short delivers trailing Loop Guard for array tool content in OpenAI and Anthropic", async () => {
+  const repo = new MemoryRepository(":memory:");
+  const capturedBodies: any[] = [];
+  const mockUpstream = http.createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(Buffer.from(chunk));
+    capturedBodies.push(JSON.parse(Buffer.concat(chunks).toString("utf8")));
+    res.writeHead(200, { "content-type": "application/json" });
+    if (req.url?.includes("/messages")) {
+      res.end(JSON.stringify({ id: "m1", type: "message", role: "assistant", content: [{ type: "text", text: "OK" }] }));
+    } else {
+      res.end(JSON.stringify({ choices: [{ message: { role: "assistant", content: "OK" } }] }));
+    }
+  });
+  const upstreamPort = await startServer(mockUpstream);
+  const proxy = createStatefulProxyServer(repo, {
+    upstream: `http://127.0.0.1:${upstreamPort}/v1`,
+    recentMessages: 20,
+    passThroughTokenBudget: 99999,
+    dynamicTools: false,
+  });
+  const proxyPort = await startServer(proxy.server);
+
+  try {
+    const openaiMsgs: any[] = [{ role: "user", content: "Fix wallpaper config in MainActivity.kt" }];
+    for (const [offset, limit] of [[1, 100], [101, 100], [201, 100], [301, 100]]) {
+      const id = `oa_${offset}`;
+      openaiMsgs.push({
+        role: "assistant",
+        content: "",
+        tool_calls: [
+          {
+            id,
+            type: "function",
+            function: {
+              name: "read_file",
+              arguments: JSON.stringify({ path: "app/MainActivity.kt", offset, limit }),
+            },
+          },
+        ],
+      });
+      openaiMsgs.push({
+        role: "tool",
+        tool_call_id: id,
+        content: [{ type: "text", text: `chunk ${offset}-${offset + limit - 1}` }],
+      });
+    }
+
+    const resOa = await fetch(`http://127.0.0.1:${proxyPort}/ns/loop-arr/s/sess-oa/v1/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: "gpt-4.1", messages: openaiMsgs }),
+    });
+    assert.equal(resOa.status, 200);
+    assert.equal(resOa.headers.get("x-stateful-mode"), "passthrough-short");
+    const oaSent = capturedBodies[0]?.messages ?? [];
+    const oaSys = String(oaSent[0]?.content ?? "");
+    const oaLast = oaSent[oaSent.length - 1];
+    assert.match(oaSys, /\[Loop Guard\].*MainActivity\.kt.*ranges already read: 1-100, 101-200, 201-300, 301-400/);
+    assert.match(oaSys, /use grep\/text search/);
+    assert.ok(Array.isArray(oaLast?.content));
+    const oaTrailingText = oaLast.content.map((p: any) => p.text ?? "").join("\n");
+    assert.match(oaTrailingText, /\[Loop Guard\].*MainActivity\.kt/);
+    assert.match(oaTrailingText, /use grep\/text search/);
+
+    const anthMsgs: any[] = [{ role: "user", content: "Fix wallpaper config in MainActivity.kt" }];
+    for (const [s, e] of [[1, 100], [101, 200], [201, 300], [301, 400]]) {
+      const id = `an_${s}`;
+      anthMsgs.push({
+        role: "assistant",
+        content: [{ type: "tool_use", id, name: "read_file", input: { filePath: "app/MainActivity.kt", startLine: s, endLine: e } }],
+      });
+      anthMsgs.push({
+        role: "user",
+        content: [{ type: "tool_result", tool_use_id: id, content: [{ type: "text", text: `lines ${s}-${e}` }] }],
+      });
+    }
+
+    const resAn = await fetch(`http://127.0.0.1:${proxyPort}/ns/loop-arr/s/sess-an/v1/messages`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: "claude-sonnet-4", system: "System", messages: anthMsgs }),
+    });
+    assert.equal(resAn.status, 200);
+    assert.equal(resAn.headers.get("x-stateful-mode"), "passthrough-short");
+    const anPayload = capturedBodies[1];
+    assert.match(String(anPayload?.system ?? ""), /\[Loop Guard\].*MainActivity\.kt.*ranges already read: 1-100, 101-200, 201-300, 301-400/);
+    const anLastBlock = anPayload?.messages?.[anPayload.messages.length - 1]?.content?.[0];
+    assert.ok(Array.isArray(anLastBlock?.content));
+    const anTrailingText = anLastBlock.content.map((p: any) => p.text ?? "").join("\n");
+    assert.match(anTrailingText, /\[Loop Guard\].*MainActivity\.kt/);
+    assert.match(anTrailingText, /use grep\/text search/);
   } finally {
     await proxy.close();
     await closeServer(mockUpstream);

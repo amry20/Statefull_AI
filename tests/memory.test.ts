@@ -334,6 +334,15 @@ test("syncs turns, handles prefix divergence, searches turns, and builds context
     assert.equal(diverged.divergedAt, 1);
     assert.equal(diverged.totalStored, 2);
     assert.equal(repo.getSessionState("nsi", "sess-1")?.lastCompactedSeq, -1);
+    assert.match(repo.getSessionState("nsi", "sess-1")?.summary ?? "", /Guralp/);
+
+    // Explicit empty sync resets summary as well
+    repo.syncSessionTurns({
+      namespace: "nsi",
+      sessionId: "sess-1",
+      messages: [],
+    });
+    assert.equal(repo.getSessionState("nsi", "sess-1")?.summary, "");
   } finally {
     repo.close();
   }

@@ -45,7 +45,7 @@ const proxy = createStatefulProxyServer(repository, {
   passThroughTokenBudget: parseIntEnv("STATEFUL_PROXY_PASSTHROUGH_TOKENS", 4800),
   contextTokenBudget: parseIntEnv("STATEFUL_PROXY_CONTEXT_TOKENS", 1800),
   maxSummaryChars: parseIntEnv("STATEFUL_PROXY_MAX_SUMMARY_CHARS", 2800),
-  maxOldToolChars: parseIntEnv("STATEFUL_PROXY_MAX_OLD_TOOL_CHARS", 2400),
+  maxOldToolChars: parseIntEnv("STATEFUL_PROXY_MAX_OLD_TOOL_CHARS", 4800),
   summaryModel: process.env.STATEFUL_PROXY_SUMMARY_MODEL || undefined,
   autoExtractMemories:
     process.env.STATEFUL_PROXY_AUTO_EXTRACT_MEMORIES !== "false" &&
@@ -63,6 +63,9 @@ const proxy = createStatefulProxyServer(repository, {
   llmDynamicTools:
     process.env.STATEFUL_PROXY_LLM_DYNAMIC_TOOLS !== "false" &&
     process.env.STATEFUL_PROXY_LLM_DYNAMIC_TOOLS !== "0",
+  llmRetrieval:
+    process.env.STATEFUL_PROXY_LLM_RETRIEVAL !== "false" &&
+    process.env.STATEFUL_PROXY_LLM_RETRIEVAL !== "0",
   maxTools: parseIntEnv("STATEFUL_PROXY_MAX_TOOLS", 32),
   minToolsToFilter: parseIntEnv("STATEFUL_PROXY_MIN_TOOLS_TO_FILTER", 20),
   minToolsTokenThreshold: parseIntEnv("STATEFUL_PROXY_MIN_TOOLS_TOKENS", 2500),
@@ -70,7 +73,7 @@ const proxy = createStatefulProxyServer(repository, {
   alwaysKeepTools:
     process.env.STATEFUL_PROXY_ALWAYS_KEEP_TOOLS !== undefined
       ? parseListEnv("STATEFUL_PROXY_ALWAYS_KEEP_TOOLS")
-      : undefined,
+      : ["heavy-compressed", "mcp-compressor", "sqz", "codebase-memory"],
   maxSessionsPerNamespace: parseIntEnv("STATEFUL_PROXY_MAX_SESSIONS", 50),
   maxSessionAgeDays: parseIntEnv("STATEFUL_PROXY_SESSION_MAX_AGE_DAYS", 30),
 });

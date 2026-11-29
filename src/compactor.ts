@@ -256,12 +256,29 @@ export function countLeadingBootstrapMessages(
   return count;
 }
 
+export function isConversationSummaryMessage(text: string): boolean {
+  if (extractUserRequestText(text) !== null) return false;
+  const trimmed = text.trim();
+  if (!trimmed) return false;
+  return (
+    /<conversation-summary>[\s\S]*?<\/conversation-summary>/i.test(trimmed) ||
+    /^The following is a compressed version of the preceeding history in the current conversation\b/i.test(
+      trimmed,
+    ) ||
+    /^Your task is to create a comprehensive, detailed summary of the entire conversation\b/i.test(
+      trimmed,
+    ) ||
+    /^Summarize the conversation history so far\b/i.test(trimmed)
+  );
+}
+
 export function isScaffoldingUserMessage(text: string): boolean {
   if (extractUserRequestText(text) !== null) return false;
   const trimmed = text.trim();
   if (!trimmed) return true;
   return (
     isBootstrapInstructionMessage(trimmed) ||
+    isConversationSummaryMessage(trimmed) ||
     /^<(?:context|editorContext|reminderInstructions)\b/i.test(trimmed)
   );
 }
@@ -291,6 +308,24 @@ export function compactOldToolOutput(text: string, maxChars: number): string {
     }
   }
   if (anchorIdx === -1) {
+    if (maxChars > 240) {
+      const prefix = "\n... [earlier tool output compacted by proxy (";
+      const suffix =
+        " chars omitted) — already read earlier; use grep/search to find symbols instead of re-reading] ...\n";
+      const approxMarkerLen = prefix.length + String(clean.length).length + suffix.length;
+      if (maxChars > approxMarkerLen + 80) {
+        const budget = maxChars - approxMarkerLen;
+        const headChars = Math.max(24, Math.floor(budget * 0.35));
+        const tailChars = Math.max(24, budget - headChars);
+        const head = clean.slice(0, headChars).trimEnd();
+        const tail = clean.slice(clean.length - tailChars).trimStart();
+        const omittedChars = Math.max(1, clean.length - headChars - tailChars);
+        const joined = `${head}${prefix}${omittedChars}${suffix}${tail}`;
+        if (joined.length <= maxChars) {
+          return joined;
+        }
+      }
+    }
     return truncateHeadTail(clean, maxChars, 0.35);
   }
 
@@ -445,6 +480,7 @@ export function compactEvictedTurns(
   let goalLine = "";
   const fileSet = new Set<string>();
   const filesOrder: string[] = [];
+  const narrativeLines: string[] = [];
   const progressLines: string[] = [];
 
   const addFiles = (paths: string[]): void => {
@@ -473,10 +509,10 @@ export function compactEvictedTurns(
             .map((s) => s.trim())
             .filter(Boolean),
         );
-      } else if (trimmed.startsWith("- ")) {
+      } else if (/^-\s*\[#\d+\]/.test(trimmed)) {
         progressLines.push(trimmed);
       } else if (!trimmed.startsWith("Progress:")) {
-        progressLines.push(`- ${trimmed}`);
+        narrativeLines.push(trimmed.replace(/^-\s+/, ""));
       }
     }
   }
@@ -504,11 +540,15 @@ export function compactEvictedTurns(
     }
   }
 
-  // Enforce maxChars by keeping Goal + Files + newest progress lines.
+  // Enforce maxChars by keeping Goal + Files + LLM narrative + newest progress lines.
   const headerParts: string[] = [];
   if (goalLine) headerParts.push(goalLine);
   if (filesOrder.length > 0) {
     headerParts.push(`Files: ${filesOrder.slice(-10).join(", ")}`);
+  }
+  if (narrativeLines.length > 0) {
+    const narrativeBudget = Math.max(240, Math.floor(maxChars * 0.6));
+    headerParts.push(truncateChars(narrativeLines.join("\n"), narrativeBudget));
   }
   headerParts.push("Progress:");
   const header = headerParts.join("\n");
@@ -519,7 +559,7 @@ export function compactEvictedTurns(
     const line = progressLines[i];
     const needed = line.length + 1;
     if (used + needed > maxChars) {
-      if (kept.length === 0) {
+      if (kept.length === 0 && maxChars - used > 90) {
         kept.unshift(truncateChars(line, Math.max(80, maxChars - used - 2)));
       }
       break;
@@ -528,5 +568,5 @@ export function compactEvictedTurns(
     used += needed;
   }
 
-  return `${header}\n${kept.join("\n")}`.trim();
+  return kept.length > 0 ? `${header}\n${kept.join("\n")}`.trim() : header.trim();
 }
