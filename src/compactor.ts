@@ -233,10 +233,41 @@ export function isScaffoldingUserMessage(text: string): boolean {
   if (!trimmed) return true;
   return (
     /^You are an expert AI programming assistant\b/i.test(trimmed) ||
-    /^<(?:environment_info|workspace_info|context|editorContext|reminderInstructions)\b/i.test(
+    /^<(?:environment_info|workspace_info|context|editorContext|reminderInstructions|instructions)\b/i.test(
       trimmed,
     )
   );
+}
+
+/**
+ * Formats an evicted turn for LLM summary refinement: skips VS Code scaffolding
+ * turns, unwraps `<userRequest>` blocks, and uses head-tail truncation so long
+ * boilerplate prefixes never hide the actual request or conclusion.
+ */
+export function formatTurnForSummaryPrompt(turn: {
+  seq: number;
+  role: string;
+  contentText: string;
+}): string | null {
+  const raw = turn.contentText ?? "";
+  if (turn.role === "user") {
+    const userReq = extractUserRequestText(raw);
+    if (userReq) {
+      const cleanReq = truncateHeadTail(userReq.replace(/\s+/g, " "), 700);
+      return `[#${turn.seq} user] ${cleanReq}`;
+    }
+    if (isScaffoldingUserMessage(raw)) {
+      return null;
+    }
+    const cleanUser = raw.replace(/\s+/g, " ").trim();
+    if (!cleanUser) return null;
+    return `[#${turn.seq} user] ${truncateHeadTail(cleanUser, 700)}`;
+  }
+
+  const normalized = raw.replace(/\s+/g, " ").trim();
+  if (!normalized) return null;
+  const maxChars = turn.role === "assistant" ? 600 : 450;
+  return `[#${turn.seq} ${turn.role}] ${truncateHeadTail(normalized, maxChars)}`;
 }
 
 function isBoilerplateGoalLine(goalLine: string): boolean {

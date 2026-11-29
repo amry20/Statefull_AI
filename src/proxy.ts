@@ -6,6 +6,7 @@ import {
   estimateTokens,
   extractKeywordsForSearch,
   extractUserRequestText,
+  formatTurnForSummaryPrompt,
   isScaffoldingUserMessage,
   isToolResultOnlyUserMessage,
   sha256Hex,
@@ -871,11 +872,19 @@ function scheduleBackgroundSummaryRefinement(options: {
   if (inFlightSummaryRefinements.has(lockKey)) {
     return;
   }
+
+  const formattedEvicted = options.evicted
+    .map((t) => formatTurnForSummaryPrompt(t))
+    .filter((line): line is string => line !== null);
+  if (formattedEvicted.length === 0) {
+    return;
+  }
+
   inFlightSummaryRefinements.add(lockKey);
 
   const promptLines = [
     "Merge the previous session summary and newly evicted turns into a dense factual engineering digest (<= 450 words).",
-    "Preserve exact file paths, function/symbol names, decisions, errors, and current goal.",
+    "Preserve exact file paths, function/symbol names, decisions, errors, and current goal. Ignore generic IDE/editor persona boilerplate and omit meta-commentary about missing details.",
   ];
   if (options.autoExtractMemories) {
     promptLines.push(
@@ -887,9 +896,7 @@ function scheduleBackgroundSummaryRefinement(options: {
     `Previous summary:\n${options.currentSummary || "(none)"}`,
     "",
     "Newly evicted turns:",
-    ...options.evicted.map(
-      (t) => `[#${t.seq} ${t.role}] ${truncateChars(t.contentText.replace(/\s+/g, " "), 320)}`,
-    ),
+    ...formattedEvicted,
   );
   const promptText = promptLines.join("\n");
 

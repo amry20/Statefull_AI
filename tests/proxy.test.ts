@@ -1128,6 +1128,113 @@ test("Background summary refinement records LLM source on success and error mess
   }
 });
 
+test("Background summary refinement skips VS Code scaffolding and unwraps <userRequest>", async () => {
+  const summaryPrompts: string[] = [];
+
+  const mock9Router = http.createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const c of req) chunks.push(c as Buffer);
+    const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+
+    if (body?.model === "commandcode/cheap-mini") {
+      summaryPrompts.push(String(body.messages?.[1]?.content || ""));
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          id: "sum-scaff",
+          choices: [
+            {
+              message: {
+                role: "assistant",
+                content: "Goal: Fix SPI DMA buffer in src/dma.c.",
+              },
+            },
+          ],
+        }),
+      );
+      return;
+    }
+
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(
+      JSON.stringify({
+        id: "main-scaff",
+        choices: [{ message: { role: "assistant", content: "OK" } }],
+      }),
+    );
+  });
+
+  const upstreamPort = await startServer(mock9Router);
+  const repo = new MemoryRepository(":memory:");
+  const proxy = createStatefulProxyServer(repo, {
+    upstream: `http://127.0.0.1:${upstreamPort}/v1`,
+    summaryModel: "commandcode/cheap-mini",
+    recentMessages: 2,
+    recentTokenBudget: 120,
+    passThroughTokenBudget: 120,
+  });
+  const proxyPort = await startServer(proxy.server);
+
+  try {
+    const personaBoilerplate =
+      "You are an expert AI programming assistant, working with a user in the VS Code editor. " +
+      "Follow the user's requirements carefully & to the letter. " +
+      "Keep answers concise. ".repeat(30);
+    const envBoilerplate =
+      "<environment_info>OS: Windows</environment_info>\n<workspace_info>- d:\\Project</workspace_info>";
+    const reminderWrap =
+      "<context>Date: 2026-11-29</context>\n<reminderInstructions>" +
+      "Prefer replace_string_in_file over insert_edit_into_file. ".repeat(20) +
+      "</reminderInstructions>\n<userRequest>\nFix SPI DMA buffer in src/dma.c\n</userRequest>";
+
+    // Case 1: Only scaffolding turns evicted -> summary model should NOT be called
+    const res1 = await fetch(`http://127.0.0.1:${proxyPort}/ns/scaff-ns/s/sess-only-scaff/v1/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        model: "gpt-4.1",
+        messages: [
+          { role: "user", content: personaBoilerplate },
+          { role: "user", content: envBoilerplate },
+          { role: "user", content: "<userRequest>\nHello\n</userRequest>" },
+          { role: "assistant", content: "Hi, how can I help?" },
+        ],
+      }),
+    });
+    assert.equal(res1.status, 200);
+    await new Promise((r) => setTimeout(r, 120));
+    assert.equal(summaryPrompts.length, 0);
+
+    // Case 2: Scaffolding + wrapped <userRequest> evicted -> summary prompt omits persona/reminder and keeps <userRequest>
+    const res2 = await fetch(`http://127.0.0.1:${proxyPort}/ns/scaff-ns/s/sess-wrapped/v1/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        model: "gpt-4.1",
+        messages: [
+          { role: "user", content: personaBoilerplate },
+          { role: "user", content: reminderWrap },
+          { role: "assistant", content: "Inspecting src/dma.c ring buffer alignment." },
+          { role: "user", content: "Any update?" },
+        ],
+      }),
+    });
+    assert.equal(res2.status, 200);
+
+    for (let i = 0; i < 40 && summaryPrompts.length === 0; i += 1) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    assert.equal(summaryPrompts.length, 1);
+    assert.doesNotMatch(summaryPrompts[0], /expert AI programming assistant/);
+    assert.doesNotMatch(summaryPrompts[0], /Prefer replace_string_in_file/);
+    assert.match(summaryPrompts[0], /Fix SPI DMA buffer in src\/dma\.c/);
+  } finally {
+    await proxy.close();
+    await closeServer(mock9Router);
+    repo.close();
+  }
+});
+
 test("Head-tail preserves end question inside long pasted <userRequest> and Loop Guard triggers on repeated tool calls", async () => {
   const capturedBodies: any[] = [];
 
