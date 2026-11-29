@@ -860,6 +860,12 @@ test("Dashboard UI (/ui, /) and overview/turns/models/config endpoints work offl
     originalTokens: 1000,
     sentTokens: 250,
   });
+  repo.recordProxyUsage({
+    namespace: "alpha-empty-ns",
+    sessionId: "sess-empty",
+    originalTokens: 50,
+    sentTokens: 50,
+  });
 
   const proxy = createStatefulProxyServer(repo, {
     upstream: `http://127.0.0.1:${upstreamPort}/v1`,
@@ -889,6 +895,21 @@ test("Dashboard UI (/ui, /) and overview/turns/models/config endpoints work offl
     assert.equal(overview.memories.length, 1);
     assert.equal(overview.tasks.length, 1);
     assert.equal(overview.checkpoints.length, 1);
+
+    const allOverviewRes = await fetch(`http://127.0.0.1:${proxyPort}/stateful/overview`);
+    assert.equal(allOverviewRes.status, 200);
+    const allOverview = (await allOverviewRes.json()) as any;
+    assert.equal(allOverview.activeNamespace, "all");
+    assert.equal(allOverview.memories.length, 1);
+    assert.equal(allOverview.memories[0].namespace, "ui-ns");
+    assert.equal(allOverview.tasks.length, 1);
+    assert.equal(allOverview.checkpoints.length, 1);
+
+    const allTurnsRes = await fetch(`http://127.0.0.1:${proxyPort}/stateful/turns?q=telemetry`);
+    assert.equal(allTurnsRes.status, 200);
+    const allTurnsJson = (await allTurnsRes.json()) as any;
+    assert.equal(allTurnsJson.namespace, "all");
+    assert.ok(allTurnsJson.count >= 1);
 
     const turnsRes = await fetch(
       `http://127.0.0.1:${proxyPort}/stateful/turns?namespace=ui-ns&q=telemetry`,

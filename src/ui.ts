@@ -567,9 +567,10 @@ export function renderDashboardHtml(): string {
     }
 
     async function loadTurns() {
-      const ns = currentNs() || (state.overview && state.overview.activeNamespace) || "default";
+      const ns = currentNs();
       const q = document.getElementById("turnQuery").value.trim();
-      const params = new URLSearchParams({ namespace: ns, limit: "20" });
+      const params = new URLSearchParams({ limit: "25" });
+      if (ns) params.set("namespace", ns);
       if (q) params.set("q", q);
       try {
         const res = await fetch("/stateful/turns?" + params.toString());
@@ -811,17 +812,19 @@ export function renderDashboardHtml(): string {
     function renderMemories(memories) {
       const box = document.getElementById("memoriesList");
       if (memories.length === 0) {
-        box.innerHTML = '<div class="empty">No memories found in this namespace.</div>';
+        const ns = currentNs();
+        box.innerHTML = '<div class="empty">' + (ns ? 'No memories found in namespace "' + esc(ns) + '".' : "No memories recorded yet.") + "</div>";
         return;
       }
-      let html = "<table><thead><tr><th>Type / Key</th><th>Content</th><th>Tags</th><th>Updated</th></tr></thead><tbody>";
+      let html = "<table><thead><tr><th>Namespace</th><th>Type / Key</th><th>Content</th><th>Tags</th><th>Updated</th></tr></thead><tbody>";
       for (const m of memories) {
         const tags = (m.tags || []).map((t) => '<span class="pill">' + esc(t) + "</span>").join("");
         html += "<tr>" +
+          '<td class="nowrap"><span class="pill">' + esc(m.namespace || "default") + "</span></td>" +
           '<td class="mono"><span class="pill amber">' + esc(m.type) + "</span>" + (m.key ? "<br>" + esc(m.key) : "") + "</td>" +
           "<td>" + esc(m.content) + "</td>" +
           "<td>" + tags + "</td>" +
-          '<td class="mono">' + esc(fmtTime(m.updatedAt)) + "</td>" +
+          '<td class="mono nowrap">' + esc(fmtTime(m.updatedAt)) + "</td>" +
           "</tr>";
       }
       html += "</tbody></table>";
@@ -833,9 +836,9 @@ export function renderDashboardHtml(): string {
       if (tasks.length === 0) {
         tBox.innerHTML = '<div class="empty">No tasks.</div>';
       } else {
-        tBox.innerHTML = "<table><thead><tr><th>Status</th><th>P</th><th>Title</th></tr></thead><tbody>" +
+        tBox.innerHTML = "<table><thead><tr><th>Namespace</th><th>Status</th><th>P</th><th>Title</th></tr></thead><tbody>" +
           tasks.map((t) =>
-            '<tr><td><span class="pill">' + esc(t.status) + "</span></td><td>P" + esc(t.priority) +
+            '<tr><td class="nowrap"><span class="pill">' + esc(t.namespace || "default") + '</span></td><td><span class="pill">' + esc(t.status) + "</span></td><td>P" + esc(t.priority) +
             "</td><td><strong>" + esc(t.title) + "</strong>" +
             (t.notes ? '<div class="submeta">' + esc(t.notes) + "</div>" : "") + "</td></tr>"
           ).join("") + "</tbody></table>";
@@ -849,7 +852,7 @@ export function renderDashboardHtml(): string {
           const next = (cp.nextSteps || []).map((s) => "<li>" + esc(s) + "</li>").join("");
           const files = (cp.activeFiles || []).map((f) => '<span class="pill">' + esc(f) + "</span>").join("");
           return '<div class="detail-box" style="margin-top:0;margin-bottom:10px;">' +
-            '<div class="submeta">' + esc(fmtTime(cp.createdAt)) + "</div>" +
+            '<div class="submeta"><span class="pill">' + esc(cp.namespace || "default") + "</span> " + esc(fmtTime(cp.createdAt)) + "</div>" +
             '<div style="margin-top:4px;">' + esc(cp.summary) + "</div>" +
             (files ? '<div style="margin-top:6px;">' + files + "</div>" : "") +
             (next ? '<ul style="margin:6px 0 0 18px;padding:0;">' + next + "</ul>" : "") +
@@ -864,13 +867,13 @@ export function renderDashboardHtml(): string {
         box.innerHTML = '<div class="empty">No matching turns found.</div>';
         return;
       }
-      let html = "<table><thead><tr><th>Seq</th><th>Session</th><th>Role</th><th>Tokens</th><th>Content</th></tr></thead><tbody>";
+      let html = "<table><thead><tr><th>Seq</th><th>Namespace / Session</th><th>Role</th><th>Tokens</th><th>Content</th></tr></thead><tbody>";
       for (const t of turns) {
         html += "<tr>" +
-          '<td class="mono">#' + esc(t.seq) + "</td>" +
-          '<td class="mono">' + esc(t.sessionId) + "</td>" +
-          '<td><span class="pill">' + esc(t.role) + "</span></td>" +
-          "<td>" + fmtNum(t.tokenEst) + "</td>" +
+          '<td class="mono nowrap">#' + esc(t.seq) + "</td>" +
+          '<td class="mono nowrap">' + esc(t.namespace || "default") + " / " + esc(t.sessionId) + "</td>" +
+          '<td class="nowrap"><span class="pill">' + esc(t.role) + "</span></td>" +
+          '<td class="nowrap">' + fmtNum(t.tokenEst) + "</td>" +
           '<td class="mono">' + esc(String(t.contentText || "").slice(0, 360)) + "</td>" +
           "</tr>";
       }

@@ -702,57 +702,63 @@ export class MemoryRepository {
   }
 
   recall(
-    namespace: string,
+    namespace: string | undefined,
     query: string,
     limit = 8,
     options?: { type?: MemoryType; tag?: string },
   ): MemoryRecord[] {
-    const safeLimit = Math.max(1, Math.min(limit, 20));
+    const safeLimit = Math.max(1, Math.min(limit, 100));
     const terms = buildFtsTerms(query);
-    const extraFilters: string[] = [];
-    const extraParams: Array<string | number> = [];
+    const filters: string[] = [];
+    const params: Array<string | number> = [];
 
+    const ns = namespace?.trim();
+    if (ns) {
+      filters.push("m.namespace = ?");
+      params.push(ns);
+    }
     if (options?.type) {
-      extraFilters.push("m.type = ?");
-      extraParams.push(options.type);
+      filters.push("m.type = ?");
+      params.push(options.type);
     }
     if (options?.tag?.trim()) {
-      extraFilters.push(
+      filters.push(
         "EXISTS (SELECT 1 FROM json_each(m.tags) WHERE LOWER(value) = LOWER(?))",
       );
-      extraParams.push(options.tag.trim());
+      params.push(options.tag.trim());
     }
 
-    const filterSql = extraFilters.length > 0 ? ` AND ${extraFilters.join(" AND ")}` : "";
+    const whereClause = filters.length > 0 ? `WHERE ${filters.join(" AND ")}` : "";
+    const andFilterSql = filters.length > 0 ? ` AND ${filters.join(" AND ")}` : "";
 
     if (terms.length === 0) {
       const rows = this.db
         .prepare(`
           SELECT m.* FROM memories m
-          WHERE m.namespace = ?${filterSql}
+          ${whereClause}
           ORDER BY m.updated_at DESC, m.id DESC
           LIMIT ?
         `)
-        .all(namespace, ...extraParams, safeLimit) as any[];
+        .all(...params, safeLimit) as any[];
       return rows.map((row) => this.mapMemoryRow(row));
     }
 
     const searchSql = `
       SELECT m.* FROM memory_search s
       JOIN memories m ON m.id = s.rowid
-      WHERE memory_search MATCH ? AND m.namespace = ?${filterSql}
+      WHERE memory_search MATCH ?${andFilterSql}
       ORDER BY bm25(memory_search, 1.0, 0.75), m.updated_at DESC, m.id DESC
       LIMIT ?
     `;
 
     let rows = this.db
       .prepare(searchSql)
-      .all(terms.join(" AND "), namespace, ...extraParams, safeLimit) as any[];
+      .all(terms.join(" AND "), ...params, safeLimit) as any[];
 
     if (rows.length === 0 && terms.length > 1) {
       rows = this.db
         .prepare(searchSql)
-        .all(terms.join(" OR "), namespace, ...extraParams, safeLimit) as any[];
+        .all(terms.join(" OR "), ...params, safeLimit) as any[];
     }
 
     if (rows.length === 0) {
@@ -761,7 +767,7 @@ export class MemoryRepository {
         try {
           rows = this.db
             .prepare(searchSql)
-            .all(prefixTerms.join(" OR "), namespace, ...extraParams, safeLimit) as any[];
+            .all(prefixTerms.join(" OR "), ...params, safeLimit) as any[];
         } catch {
           // Ignore malformed prefix syntax and fall back to fuzzy scan.
         }
@@ -772,11 +778,11 @@ export class MemoryRepository {
       const candidates = this.db
         .prepare(`
           SELECT m.* FROM memories m
-          WHERE m.namespace = ?${filterSql}
+          ${whereClause}
           ORDER BY m.updated_at DESC, m.id DESC
           LIMIT 200
         `)
-        .all(namespace, ...extraParams) as any[];
+        .all(...params) as any[];
       rows = candidates
         .map((row) => ({
           row,
@@ -1098,45 +1104,42 @@ export class MemoryRepository {
   }
 
   listTasks(
-    namespace: string,
+    namespace: string | undefined,
     options?: { status?: TaskStatus | "active" | "all"; limit?: number },
   ): TaskRecord[] {
     const safeLimit = Math.max(1, Math.min(options?.limit ?? 20, 50));
     const status = options?.status ?? "active";
+    const filters: string[] = [];
+    const params: Array<string | number> = [];
 
-    let rows: any[];
-    if (status === "all") {
-      rows = this.db
-        .prepare(`
-          SELECT * FROM tasks
-          WHERE namespace = ?
-          ORDER BY priority ASC, updated_at DESC, id DESC
-          LIMIT ?
-        `)
-        .all(namespace, safeLimit) as any[];
-    } else if (status === "active") {
-      rows = this.db
-        .prepare(`
-          SELECT * FROM tasks
-          WHERE namespace = ? AND status IN ('pending', 'in_progress', 'blocked')
-          ORDER BY
-            CASE status WHEN 'in_progress' THEN 0 WHEN 'blocked' THEN 1 ELSE 2 END,
-            priority ASC,
-            updated_at DESC,
-            id DESC
-          LIMIT ?
-        `)
-        .all(namespace, safeLimit) as any[];
-    } else {
-      rows = this.db
-        .prepare(`
-          SELECT * FROM tasks
-          WHERE namespace = ? AND status = ?
-          ORDER BY priority ASC, updated_at DESC, id DESC
-          LIMIT ?
-        `)
-        .all(namespace, status, safeLimit) as any[];
+    const ns = namespace?.trim();
+    if (ns) {
+      filters.push("namespace = ?");
+      params.push(ns);
     }
+
+    let orderBy = "ORDER BY priority ASC, updated_at DESC, id DESC";
+    if (status === "active") {
+      filters.push("status IN ('pending', 'in_progress', 'blocked')");
+      orderBy = `ORDER BY
+        CASE status WHEN 'in_progress' THEN 0 WHEN 'blocked' THEN 1 ELSE 2 END,
+        priority ASC,
+        updated_at DESC,
+        id DESC`;
+    } else if (status !== "all") {
+      filters.push("status = ?");
+      params.push(status);
+    }
+
+    const whereClause = filters.length > 0 ? `WHERE ${filters.join(" AND ")}` : "";
+    const rows = this.db
+      .prepare(`
+        SELECT * FROM tasks
+        ${whereClause}
+        ${orderBy}
+        LIMIT ?
+      `)
+      .all(...params, safeLimit) as any[];
 
     return rows.map((row) => this.mapTaskRow(row));
   }
@@ -1196,16 +1199,27 @@ export class MemoryRepository {
     return this.mapCheckpointRow(row);
   }
 
-  latestCheckpoints(namespace: string, limit = 1): CheckpointRecord[] {
+  latestCheckpoints(namespace: string | undefined, limit = 1): CheckpointRecord[] {
     const safeLimit = Math.max(1, Math.min(limit, 10));
-    const rows = this.db
-      .prepare(`
-        SELECT * FROM checkpoints
-        WHERE namespace = ?
-        ORDER BY created_at DESC, id DESC
-        LIMIT ?
-      `)
-      .all(namespace, safeLimit) as any[];
+    const ns = namespace?.trim();
+    const rows = (
+      ns
+        ? this.db
+            .prepare(`
+              SELECT * FROM checkpoints
+              WHERE namespace = ?
+              ORDER BY created_at DESC, id DESC
+              LIMIT ?
+            `)
+            .all(ns, safeLimit)
+        : this.db
+            .prepare(`
+              SELECT * FROM checkpoints
+              ORDER BY created_at DESC, id DESC
+              LIMIT ?
+            `)
+            .all(safeLimit)
+    ) as any[];
     return rows.map((row) => this.mapCheckpointRow(row));
   }
 
@@ -1655,7 +1669,7 @@ export class MemoryRepository {
   }
 
   searchTurns(
-    namespace: string,
+    namespace: string | undefined,
     query: string,
     options?: {
       sessionId?: string;
@@ -1668,9 +1682,14 @@ export class MemoryRepository {
     const safeLimit = Math.max(1, Math.min(options?.limit ?? 6, 30));
     const excludeScaffolding = options?.excludeScaffolding ?? true;
     const terms = buildFtsTerms(query);
-    const filters: string[] = ["t.namespace = ?"];
-    const params: Array<string | number> = [namespace];
+    const filters: string[] = [];
+    const params: Array<string | number> = [];
 
+    const ns = namespace?.trim();
+    if (ns) {
+      filters.push("t.namespace = ?");
+      params.push(ns);
+    }
     if (options?.sessionId) {
       filters.push("t.session_id = ?");
       params.push(options.sessionId);
@@ -1684,6 +1703,9 @@ export class MemoryRepository {
       params.push(options.maxSeqExclusive);
     }
 
+    const whereClause = filters.length > 0 ? `WHERE ${filters.join(" AND ")}` : "";
+    const andFilterSql = filters.length > 0 ? ` AND ${filters.join(" AND ")}` : "";
+
     const filterRows = (candidates: any[]): any[] =>
       excludeScaffolding
         ? candidates.filter(
@@ -1696,7 +1718,7 @@ export class MemoryRepository {
       const rows = this.db
         .prepare(`
           SELECT t.* FROM turns t
-          WHERE ${filters.join(" AND ")}
+          ${whereClause}
           ORDER BY t.seq DESC, t.id DESC
           LIMIT ?
         `)
@@ -1708,7 +1730,7 @@ export class MemoryRepository {
     const searchSql = `
       SELECT t.* FROM turns_search s
       JOIN turns t ON t.id = s.rowid
-      WHERE turns_search MATCH ? AND ${filters.join(" AND ")}
+      WHERE turns_search MATCH ?${andFilterSql}
       ORDER BY bm25(turns_search), t.seq DESC
       LIMIT ?
     `;
@@ -1743,7 +1765,7 @@ export class MemoryRepository {
         this.db
           .prepare(`
             SELECT t.* FROM turns t
-            WHERE ${filters.join(" AND ")}
+            ${whereClause}
             ORDER BY t.seq DESC, t.id DESC
             LIMIT 250
           `)

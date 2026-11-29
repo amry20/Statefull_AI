@@ -1348,7 +1348,7 @@ export function createStatefulProxyServer(
         const q = parsed.searchParams.get("q") || "";
         const stats = repository.getStats(ns);
         const sessions = repository.listSessionStates(ns, 50);
-        const targetNs = ns ?? stats.namespaces[0] ?? defaultNamespace;
+        const targetNs = ns ?? "all";
         const body = JSON.stringify({
           ok: true,
           upstream: config.upstream,
@@ -1359,9 +1359,9 @@ export function createStatefulProxyServer(
           sessions,
           recentLogs: repository.listRecentRequestLogs(ns, 60),
           activeNamespace: targetNs,
-          memories: repository.recall(targetNs, q, 20),
-          tasks: repository.listTasks(targetNs, { status: "all", limit: 30 }),
-          checkpoints: repository.latestCheckpoints(targetNs, 10),
+          memories: repository.recall(ns, q, 100),
+          tasks: repository.listTasks(ns, { status: "all", limit: 50 }),
+          checkpoints: repository.latestCheckpoints(ns, 10),
         });
         res.writeHead(200, { "content-type": "application/json" });
         res.end(body);
@@ -1370,7 +1370,7 @@ export function createStatefulProxyServer(
 
       if (method === "GET" && route.upstreamPath === "/stateful/turns") {
         const parsed = new URL(req.url || "/", "http://localhost");
-        const ns = parsed.searchParams.get("namespace") || defaultNamespace;
+        const ns = parsed.searchParams.get("namespace") || undefined;
         const q = parsed.searchParams.get("q") || "";
         const sessionId = parsed.searchParams.get("sessionId") || undefined;
         const rawLimit = Number.parseInt(parsed.searchParams.get("limit") || "15", 10);
@@ -1379,7 +1379,7 @@ export function createStatefulProxyServer(
         res.writeHead(200, { "content-type": "application/json" });
         res.end(
           JSON.stringify({
-            namespace: ns,
+            namespace: ns ?? "all",
             count: turns.length,
             turns,
           }),
