@@ -227,15 +227,42 @@ export function isToolResultOnlyUserMessage(text: string): boolean {
   return lines.every((l) => /^\[tool_result:[^\]]*\]/i.test(l));
 }
 
+export function isBootstrapInstructionMessage(text: string): boolean {
+  if (extractUserRequestText(text) !== null) return false;
+  if (isToolResultOnlyUserMessage(text)) return false;
+  const trimmed = text.trim();
+  if (!trimmed) return false;
+  return (
+    /^You are (?:an expert AI programming assistant|a (?:highly sophisticated|helpful|coding|software)\s+(?:AI\s+)?(?:assistant|agent))\b/i.test(
+      trimmed,
+    ) ||
+    /<(?:instructions|modeInstructions|custom_instructions|user_instructions|system_instruction|rules|copilot-instructions)\b/i.test(
+      trimmed,
+    ) ||
+    /^<(?:environment_info|workspace_info)\b/i.test(trimmed) ||
+    /^(?:#\s*AGENTS\.md\b|<!--\s*AGENTS\b)/im.test(trimmed)
+  );
+}
+
+export function countLeadingBootstrapMessages(
+  messages: Array<{ role: string; contentText: string }>,
+): number {
+  let count = 0;
+  for (const msg of messages) {
+    if (msg.role !== "user") break;
+    if (!isBootstrapInstructionMessage(msg.contentText)) break;
+    count += 1;
+  }
+  return count;
+}
+
 export function isScaffoldingUserMessage(text: string): boolean {
   if (extractUserRequestText(text) !== null) return false;
   const trimmed = text.trim();
   if (!trimmed) return true;
   return (
-    /^You are an expert AI programming assistant\b/i.test(trimmed) ||
-    /^<(?:environment_info|workspace_info|context|editorContext|reminderInstructions|instructions)\b/i.test(
-      trimmed,
-    )
+    isBootstrapInstructionMessage(trimmed) ||
+    /^<(?:context|editorContext|reminderInstructions)\b/i.test(trimmed)
   );
 }
 
@@ -344,10 +371,12 @@ export function formatTurnForSummaryPrompt(turn: {
 }): string | null {
   const raw = turn.contentText ?? "";
   if (turn.role === "user") {
+    const hasImage = /\[image\]/i.test(raw);
     const userReq = extractUserRequestText(raw);
     if (userReq) {
       const cleanReq = truncateHeadTail(userReq.replace(/\s+/g, " "), 800);
-      return `[#${turn.seq} user] ${cleanReq}`;
+      const imgSuffix = hasImage && !/\[image\]/i.test(cleanReq) ? " [attached image]" : "";
+      return `[#${turn.seq} user] ${cleanReq}${imgSuffix}`;
     }
     if (isScaffoldingUserMessage(raw)) {
       return null;

@@ -4,6 +4,7 @@ import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/
 import {
   compactEvictedTurns,
   compactOldToolOutput,
+  countLeadingBootstrapMessages,
   estimateTokens,
   extractKeywordsForSearch,
   extractUserRequestText,
@@ -23,9 +24,13 @@ import {
 import { createStatefulServer } from "./server.js";
 import {
   DynamicToolsConfig,
+  McpGroupCatalogEntry,
   ToolFormat,
+  buildMcpGroupCatalog,
+  detectToolGroup,
   extractForcedToolName,
   extractUsedToolNamesFromMessages,
+  listCoreToolNames,
   pruneToolsForRequest,
 } from "./tool-pruner.js";
 import { renderDashboardHtml } from "./ui.js";
@@ -42,10 +47,13 @@ export interface StatefulProxyConfig {
   maxOldToolChars?: number;
   summaryModel?: string;
   autoExtractMemories?: boolean;
+  rewriteUserPrompt?: boolean;
+  promptRewriteTimeoutMs?: number;
   embeddingModel?: string;
   enabled?: boolean;
   requestTimeoutMs?: number;
   dynamicTools?: boolean;
+  llmDynamicTools?: boolean;
   maxTools?: number;
   minToolsToFilter?: number;
   minToolsTokenThreshold?: number;
@@ -82,11 +90,13 @@ const DEFAULT_PASSTHROUGH_TOKEN_BUDGET = 4800;
 const DEFAULT_CONTEXT_TOKEN_BUDGET = 1800;
 const DEFAULT_MAX_SUMMARY_CHARS = 2800;
 const DEFAULT_MAX_OLD_TOOL_CHARS = 4500;
+const DEFAULT_PROMPT_REWRITE_TIMEOUT_MS = 4000;
 const DEFAULT_TIMEOUT_MS = 180_000;
 const DEFAULT_MAX_TOOLS = 32;
 const DEFAULT_MIN_TOOLS_TO_FILTER = 20;
 const DEFAULT_MIN_TOOLS_TOKENS = 2500;
-const DEFAULT_TOOL_TTL_REQUESTS = 8;
+const DEFAULT_TOOL_TTL_REQUESTS = 6;
+const DEFAULT_ALWAYS_KEEP_TOOLS: string[] = [];
 
 export function parseProxyRoute(
   rawUrl: string,
@@ -234,6 +244,8 @@ function extractAnthropicMessageText(msg: any): string {
       if (!block || typeof block !== "object") continue;
       if (block.type === "text" && typeof block.text === "string") {
         parts.push(block.text);
+      } else if (block.type === "image") {
+        parts.push("[image]");
       } else if (block.type === "thinking" && typeof block.thinking === "string") {
         parts.push(`[thinking] ${truncateChars(block.thinking, 200)}`);
       } else if (block.type === "tool_use") {
@@ -274,14 +286,82 @@ function normalizeAnthropicMessages(messages: any[]): NormalizedMessage[] {
   });
 }
 
+function extractVsCodeSessionLogId(text: string): string | null {
+  const match = text.match(/VSCODE_TARGET_SESSION_LOG:\s*([^\r\n]+)/i);
+  if (!match) return null;
+  const cleaned = match[1].trim().replace(/\\/g, "/").toLowerCase();
+  return cleaned.length > 0 ? cleaned : null;
+}
+
+function extractWorkspaceInfoTag(text: string): string {
+  const match = text.match(/<workspace_info>([\s\S]*?)<\/workspace_info>/i);
+  return match ? match[1].replace(/\s+/g, " ").trim().toLowerCase() : "";
+}
+
+function sumBootstrapTokens(
+  normalized: NormalizedMessage[],
+  bootstrapCount: number,
+): number {
+  if (bootstrapCount <= 0) return 0;
+  let total = 0;
+  for (let i = 0; i < bootstrapCount; i += 1) {
+    total += normalized[i]?.tokenEst ?? 0;
+  }
+  return total;
+}
+
+function extractOpenAISystemText(systemMsgs: any[]): string {
+  return systemMsgs.map((m) => extractOpenAIMessageText(m)).filter(Boolean).join("\n");
+}
+
+function extractAnthropicSystemText(systemField: unknown): string {
+  if (typeof systemField === "string") return systemField;
+  if (Array.isArray(systemField)) {
+    return systemField
+      .map((b: any) => (typeof b === "string" ? b : typeof b?.text === "string" ? b.text : ""))
+      .filter(Boolean)
+      .join("\n");
+  }
+  return "";
+}
+
 function deriveSessionId(
   namespace: string,
   normalized: NormalizedMessage[],
   explicitSessionId?: string,
+  systemText = "",
 ): string {
   if (explicitSessionId) return explicitSessionId;
   const first = normalized[0];
   if (!first) return `${namespace}:ephemeral`;
+
+  const bootstrapCount = countLeadingBootstrapMessages(normalized);
+  const scanCount = Math.max(2, bootstrapCount);
+  const logSources = [
+    systemText,
+    ...normalized.slice(0, scanCount).map((m) => m.contentText),
+  ];
+  for (const src of logSources) {
+    if (!src) continue;
+    const logId = extractVsCodeSessionLogId(src);
+    if (logId) {
+      return `auto-${sha256Hex(`${namespace}\0vscode-log:${logId}`).slice(0, 16)}`;
+    }
+  }
+
+  if (bootstrapCount > 0) {
+    const workspaceTag = normalized
+      .slice(0, bootstrapCount)
+      .map((m) => extractWorkspaceInfoTag(m.contentText))
+      .filter(Boolean)
+      .join("|");
+    const firstReal = normalized[bootstrapCount];
+    const realAnchor = firstReal
+      ? (extractUserRequestText(firstReal.contentText) ?? firstReal.msgHash)
+      : first.msgHash;
+    return `auto-${sha256Hex(`${namespace}\0bootstrap\0${workspaceTag}\0${realAnchor}`).slice(0, 16)}`;
+  }
+
   return `auto-${sha256Hex(`${namespace}\0${first.msgHash}`).slice(0, 16)}`;
 }
 
@@ -576,8 +656,7 @@ function appendActiveRequestToContext(
   return contextText.trim() ? `${contextText}\n\n${activeBlock}` : activeBlock;
 }
 
-function detectToolLoopWarning(messages: any[], format: ToolFormat): string {
-  // Scope to current active user turn so normal multi-turn tool chains don't accumulate.
+function sliceActiveTurnMessages(messages: any[], format: ToolFormat): any[] {
   let turnStartIdx = -1;
   for (let i = messages.length - 1; i >= 0; i -= 1) {
     const msg = messages[i];
@@ -587,7 +666,12 @@ function detectToolLoopWarning(messages: any[], format: ToolFormat): string {
     turnStartIdx = i;
     break;
   }
-  const activeSlice = turnStartIdx >= 0 ? messages.slice(turnStartIdx + 1) : messages;
+  return turnStartIdx >= 0 ? messages.slice(turnStartIdx + 1) : messages;
+}
+
+function detectToolLoopWarning(messages: any[], format: ToolFormat): string {
+  // Scope to current active user turn so normal multi-turn tool chains don't accumulate.
+  const activeSlice = sliceActiveTurnMessages(messages, format);
 
   const nameCounts = new Map<string, number>();
   const exactCounts = new Map<string, { name: string; count: number }>();
@@ -650,6 +734,93 @@ function detectToolLoopWarning(messages: any[], format: ToolFormat): string {
   }
   if (topCount < 8) return "";
   return `[Loop Guard] You called "${topTool}" ${topCount} times in this turn. Batch remaining commands or synthesize what you already observed before running more probes.`;
+}
+
+const TOOL_ERROR_RE =
+  /\b(CommandNotFoundException|ObjectNotFound|BUILD FAILED|FAILURE:|INSTALL_FAILED_\w+|Exit Code:\s*[1-9]\d*|ERROR:\s*[1-9]\d*|is not recognized as the name of a cmdlet|permission denied|ENOENT|cannot find path|Unresolved reference)\b/i;
+
+function extractTrailingToolTexts(messages: any[], format: ToolFormat): string[] {
+  const activeSlice = sliceActiveTurnMessages(messages, format);
+  const trailing: string[] = [];
+  for (let i = activeSlice.length - 1; i >= 0; i -= 1) {
+    const msg = activeSlice[i];
+    if (!msg || typeof msg !== "object") break;
+    const role = String(msg.role || "");
+    if (format === "openai-chat" && role === "tool") {
+      trailing.unshift(extractOpenAIMessageText(msg));
+    } else if (
+      format === "anthropic" &&
+      role === "user" &&
+      hasAnthropicBlockType(msg, "tool_result")
+    ) {
+      trailing.unshift(extractAnthropicMessageText(msg));
+    } else if (format === "openai-responses" && msg.type === "function_call_output") {
+      trailing.unshift(String(msg.output ?? ""));
+    } else {
+      break;
+    }
+  }
+  return trailing;
+}
+
+function detectGroundingWarning(messages: any[], format: ToolFormat): string {
+  const trailing = extractTrailingToolTexts(messages, format);
+  if (trailing.length === 0) return "";
+
+  let sawEmpty = false;
+  let sawError = false;
+  for (const raw of trailing) {
+    const stripped = raw
+      .replace(/^\[tool_call_id=[^\]]*\]\s*/i, "")
+      .replace(/^\[tool_result:[^\]]*\]\s*/i, "")
+      .replace(/```[\s\S]*?```/g, "")
+      .trim();
+    if (!stripped || /^\(no output\)$/i.test(stripped)) {
+      sawEmpty = true;
+    }
+    if (TOOL_ERROR_RE.test(stripped) || TOOL_ERROR_RE.test(raw)) {
+      sawError = true;
+    }
+  }
+
+  if (sawError) {
+    return '[Grounding Guard] The latest tool/command output reported an error or failure. Do NOT claim the build, install, test, or fix succeeded until a follow-up check outputs explicit verified success.';
+  }
+  if (sawEmpty) {
+    return '[Grounding Guard] The latest tool/command returned "(no output)" or empty stdout. Do NOT assume it succeeded — verify explicit build/install/check output (e.g. dumpsys, exit status, or reading the file) before claiming completion.';
+  }
+  return "";
+}
+
+function buildPassthroughExtraContext(options: {
+  repository: MemoryRepository;
+  namespace: string;
+  normalized: NormalizedMessage[];
+  recentSlice: any[];
+  format: ToolFormat;
+  hiddenGroupsNotice: string;
+  contextTokenBudget: number;
+}): string {
+  const grounding = detectGroundingWarning(options.recentSlice, options.format);
+  let memText = "";
+  if (options.normalized.length > 0) {
+    const activeUser = findActiveUserRequest(options.normalized);
+    const query = buildRetrievalQuery(options.normalized, activeUser);
+    if (query.trim()) {
+      const pack = options.repository.buildContextPack({
+        namespace: options.namespace,
+        query,
+        maxTokens: Math.min(options.contextTokenBudget, 700),
+        memoryLimit: 5,
+        turnLimit: 0,
+        taskLimit: 3,
+      });
+      if (pack.memoriesCount > 0 || pack.hasCheckpoint || pack.tasksCount > 0) {
+        memText = pack.text;
+      }
+    }
+  }
+  return joinContextSections(memText, options.hiddenGroupsNotice, grounding);
 }
 
 function joinContextSections(...sections: string[]): string {
@@ -946,6 +1117,461 @@ function extractSummaryResponseText(data: any): string {
   return "";
 }
 
+function extractRewriteCandidate(text: string): {
+  inner: string;
+  apply: (rewritten: string) => string;
+} | null {
+  const userReqMatch = text.match(/<userRequest>([\s\S]*?)<\/userRequest>/i);
+  if (userReqMatch) {
+    const inner = userReqMatch[1].trim();
+    if (!inner) return null;
+    return {
+      inner,
+      apply: (rewritten: string) =>
+        text.replace(
+          /<userRequest>[\s\S]*?<\/userRequest>/i,
+          `<userRequest>\n${rewritten}\n</userRequest>`,
+        ),
+    };
+  }
+  if (isScaffoldingUserMessage(text)) return null;
+  const trimmed = text.trim();
+  if (!trimmed || trimmed.startsWith("[Active User Request]")) return null;
+  return {
+    inner: trimmed,
+    apply: (rewritten: string) => rewritten,
+  };
+}
+
+function shouldSkipPromptRewrite(text: string): boolean {
+  const trimmed = text.trim();
+  if (trimmed.length < 10 || trimmed.length > 4000) return true;
+  if (/^[\[{]/.test(trimmed)) return true;
+  const fenceMatches = trimmed.match(/```[\s\S]*?```/g);
+  if (fenceMatches) {
+    const fenceChars = fenceMatches.reduce((sum, b) => sum + b.length, 0);
+    if (fenceChars > trimmed.length * 0.65) return true;
+  }
+  if (trimmed.split(/\r?\n/).length > 15) return true;
+  return false;
+}
+
+function isValidPromptRewrite(original: string, rewritten: string): boolean {
+  const cleanOrig = original.trim();
+  const cleanNew = rewritten.trim();
+  if (!cleanNew || cleanNew === cleanOrig) return false;
+  if (cleanNew.length > cleanOrig.length * 1.8 + 40) return false;
+  if (cleanNew.length < cleanOrig.length * 0.35) return false;
+  const origTicks = cleanOrig.match(/`[^`\n]+`/g) ?? [];
+  for (const tick of origTicks) {
+    if (!cleanNew.includes(tick)) return false;
+  }
+  return true;
+}
+
+function buildHelperAuthHeaders(
+  headers: Record<string, string>,
+  upstreamApiKey?: string,
+): Record<string, string> {
+  const reqHeaders: Record<string, string> = {
+    "content-type": "application/json",
+  };
+  if (headers["authorization"]) {
+    reqHeaders["authorization"] = headers["authorization"];
+  } else if (headers["Authorization"]) {
+    reqHeaders["authorization"] = headers["Authorization"];
+  } else if (headers["x-api-key"]) {
+    reqHeaders["authorization"] = `Bearer ${headers["x-api-key"]}`;
+  } else if (upstreamApiKey) {
+    reqHeaders["authorization"] = `Bearer ${upstreamApiKey}`;
+  }
+  return reqHeaders;
+}
+
+async function rewriteTextWithHelperModel(options: {
+  upstreamBase: string;
+  upstreamApiKey?: string;
+  headers: Record<string, string>;
+  summaryModel: string;
+  timeoutMs: number;
+  text: string;
+}): Promise<{ text: string; status: "rewritten" | "unchanged" | "fallback"; reason?: string }> {
+  const target = buildUpstreamUrl(options.upstreamBase, "/v1/chat/completions");
+  const reqHeaders = buildHelperAuthHeaders(options.headers, options.upstreamApiKey);
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), options.timeoutMs);
+  try {
+    const res = await fetch(target, {
+      method: "POST",
+      headers: reqHeaders,
+      signal: controller.signal,
+      body: JSON.stringify({
+        model: options.summaryModel,
+        stream: false,
+        temperature: 0,
+        max_tokens: Math.min(1800, Math.max(512, Math.ceil(options.text.length * 0.8))),
+        messages: [
+          {
+            role: "system",
+            content:
+              "Fix spelling typos, spacing, and rough phrasing in the user's prompt so it reads clearly in the same language (Indonesian/English/mixed). Preserve exact meaning, intent, code blocks, backticks, file paths, symbol names, numbers, URLs, flags, and commands verbatim. Output ONLY the corrected prompt text without quotes, commentary, or answering the prompt.",
+          },
+          { role: "user", content: options.text },
+        ],
+      }),
+    });
+    if (!res.ok) return { text: options.text, status: "fallback", reason: `HTTP ${res.status}` };
+    const data = (await res.json()) as any;
+    const rawOut = extractSummaryResponseText(data);
+    if (!rawOut) return { text: options.text, status: "fallback", reason: "empty response" };
+    const cleaned = rawOut.trim();
+    if (cleaned === options.text.trim()) {
+      return { text: options.text, status: "unchanged" };
+    }
+    if (!isValidPromptRewrite(options.text, cleaned)) {
+      return { text: options.text, status: "fallback", reason: "validation rejected" };
+    }
+    return { text: cleaned, status: "rewritten" };
+  } catch (err) {
+    const reason =
+      err instanceof Error && err.name === "AbortError"
+        ? `timeout >${options.timeoutMs}ms`
+        : err instanceof Error
+          ? truncateChars(err.message, 80)
+          : "error";
+    return { text: options.text, status: "fallback", reason };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function maybeRewriteLastUserPrompt(options: {
+  messages: any[];
+  format: ToolFormat;
+  enabled: boolean;
+  summaryModel?: string;
+  namespace?: string;
+  sessionId?: string;
+  upstreamBase: string;
+  upstreamApiKey?: string;
+  headers: Record<string, string>;
+  timeoutMs: number;
+  diagHeaders: Record<string, string>;
+}): Promise<{
+  messages: any[];
+  modified: boolean;
+  rewriteStatus: string;
+  rewriteNote: string;
+}> {
+  const { messages, format, enabled, summaryModel, diagHeaders } = options;
+  const noop = { messages, modified: false, rewriteStatus: "", rewriteNote: "" };
+  if (!enabled || !summaryModel || messages.length === 0) {
+    return noop;
+  }
+  if (options.headers["x-stateful-bypass-rewrite"] === "1") {
+    return noop;
+  }
+
+  const lastIdx = messages.length - 1;
+  const lastMsg = messages[lastIdx];
+  if (!lastMsg || typeof lastMsg !== "object" || String(lastMsg.role) !== "user") {
+    return noop;
+  }
+  if (format === "anthropic" && hasAnthropicBlockType(lastMsg, "tool_result")) {
+    return noop;
+  }
+
+  let candidate: { inner: string; apply: (rewritten: string) => string } | null = null;
+  let buildUpdatedMessages: ((rewritten: string) => any[]) | null = null;
+
+  if (typeof lastMsg.content === "string") {
+    candidate = extractRewriteCandidate(lastMsg.content);
+    if (candidate) {
+      const c = candidate;
+      buildUpdatedMessages = (rewritten: string) => {
+        const next = messages.slice();
+        next[lastIdx] = { ...lastMsg, content: c.apply(rewritten) };
+        return next;
+      };
+    }
+  } else if (Array.isArray(lastMsg.content)) {
+    let targetBlockIdx = -1;
+    for (let i = lastMsg.content.length - 1; i >= 0; i -= 1) {
+      const b = lastMsg.content[i];
+      if (b && typeof b === "object" && b.type === "text" && typeof b.text === "string") {
+        targetBlockIdx = i;
+        break;
+      }
+    }
+    if (targetBlockIdx !== -1) {
+      candidate = extractRewriteCandidate(lastMsg.content[targetBlockIdx].text as string);
+      if (candidate) {
+        const c = candidate;
+        const idx = targetBlockIdx;
+        buildUpdatedMessages = (rewritten: string) => {
+          const nextContent = lastMsg.content.slice();
+          nextContent[idx] = {
+            ...lastMsg.content[idx],
+            text: c.apply(rewritten),
+          };
+          const next = messages.slice();
+          next[lastIdx] = { ...lastMsg, content: nextContent };
+          return next;
+        };
+      }
+    }
+  }
+
+  if (!candidate || !buildUpdatedMessages || shouldSkipPromptRewrite(candidate.inner)) {
+    return noop;
+  }
+
+  const result = await rewriteTextWithHelperModel({
+    upstreamBase: options.upstreamBase,
+    upstreamApiKey: options.upstreamApiKey,
+    headers: options.headers,
+    summaryModel,
+    timeoutMs: options.timeoutMs,
+    text: candidate.inner,
+  });
+
+  const tag = `${options.namespace ?? "default"}/${options.sessionId ?? "?"}`;
+  if (result.status === "rewritten") {
+    diagHeaders["x-stateful-prompt-rewritten"] = "1";
+    const beforeShort = truncateChars(candidate.inner.replace(/\s+/g, " "), 140);
+    const afterShort = truncateChars(result.text.replace(/\s+/g, " "), 140);
+    const note = `${beforeShort} -> ${afterShort}`;
+    console.log(`[stateful-rewrite] ${tag} fixed: ${note}`);
+    return {
+      messages: buildUpdatedMessages(result.text),
+      modified: true,
+      rewriteStatus: "rewritten",
+      rewriteNote: note,
+    };
+  }
+  if (result.status === "fallback") {
+    diagHeaders["x-stateful-prompt-rewritten"] = "fallback";
+    const reason = result.reason || "fallback";
+    console.warn(`[stateful-rewrite] ${tag} fallback (${reason})`);
+    return {
+      messages,
+      modified: false,
+      rewriteStatus: "fallback",
+      rewriteNote: reason,
+    };
+  }
+  return {
+    messages,
+    modified: false,
+    rewriteStatus: "unchanged",
+    rewriteNote: "",
+  };
+}
+
+function parseHelperSelectedGroups(
+  rawOut: string,
+  catalog: McpGroupCatalogEntry[],
+): string[] | null {
+  const validGroups = new Set(catalog.map((c) => c.group.toLowerCase()));
+  const stripped = rawOut
+    .trim()
+    .replace(/^```(?:json)?\s*/i, "")
+    .replace(/```\s*$/i, "")
+    .trim();
+  const arrayMatch = stripped.match(/\[[\s\S]*?\]/);
+  const jsonText = arrayMatch ? arrayMatch[0] : stripped;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(jsonText);
+  } catch {
+    return null;
+  }
+  const arr = Array.isArray(parsed)
+    ? parsed
+    : parsed && typeof parsed === "object" && Array.isArray((parsed as any).groups)
+      ? (parsed as any).groups
+      : null;
+  if (!arr) return null;
+
+  const picked: string[] = [];
+  const seen = new Set<string>();
+  for (const item of arr) {
+    if (typeof item !== "string") continue;
+    const norm = item.trim().toLowerCase();
+    if (!validGroups.has(norm) || seen.has(norm)) continue;
+    seen.add(norm);
+    picked.push(norm);
+  }
+  return picked;
+}
+
+async function selectToolGroupsWithHelperModel(options: {
+  messages: any[];
+  normalized: NormalizedMessage[];
+  format: ToolFormat;
+  tools: any[] | undefined;
+  dynamicToolsConfig: DynamicToolsConfig;
+  activeStickyGroups?: string[];
+  enabled: boolean;
+  bypassTools: boolean;
+  summaryModel?: string;
+  namespace?: string;
+  sessionId?: string;
+  upstreamBase: string;
+  upstreamApiKey?: string;
+  headers: Record<string, string>;
+  timeoutMs: number;
+  diagHeaders: Record<string, string>;
+}): Promise<{ groups: string[]; decisionRan: boolean; status: string; note: string }> {
+  const {
+    messages,
+    normalized,
+    format,
+    tools,
+    dynamicToolsConfig,
+    activeStickyGroups = [],
+    enabled,
+    bypassTools,
+    summaryModel,
+    diagHeaders,
+  } = options;
+  const noop = { groups: [] as string[], decisionRan: false, status: "", note: "" };
+  if (
+    !enabled ||
+    !summaryModel ||
+    bypassTools ||
+    !dynamicToolsConfig.enabled ||
+    !Array.isArray(tools) ||
+    tools.length === 0 ||
+    messages.length === 0
+  ) {
+    return noop;
+  }
+
+  const lastMsg = messages[messages.length - 1];
+  if (!lastMsg || typeof lastMsg !== "object" || String(lastMsg.role) !== "user") {
+    return noop;
+  }
+  if (format === "anthropic" && hasAnthropicBlockType(lastMsg, "tool_result")) {
+    return noop;
+  }
+
+  const rawText =
+    format === "anthropic"
+      ? extractAnthropicMessageText(lastMsg)
+      : extractOpenAIMessageText(lastMsg);
+  const extracted = extractUserRequestText(rawText);
+  if (!extracted && isScaffoldingUserMessage(rawText)) {
+    return noop;
+  }
+  const userText = truncateHeadTail((extracted ?? rawText).trim(), 1000);
+  if (userText.length < 3) {
+    return noop;
+  }
+
+  const catalog = buildMcpGroupCatalog(tools, format, dynamicToolsConfig);
+  if (catalog.length === 0) {
+    return noop;
+  }
+
+  const coreTools = listCoreToolNames(tools, format).slice(0, 14);
+  const coreHint =
+    coreTools.length > 0
+      ? `Already available built-in IDE tools (do not pick MCP if these suffice): ${coreTools.join(", ")}\n`
+      : "";
+
+  const recentParts: string[] = [];
+  for (let i = normalized.length - 2; i >= 0 && recentParts.length < 2; i -= 1) {
+    const m = normalized[i];
+    const txt = m.contentText.trim();
+    if (!txt || (m.role === "user" && isScaffoldingUserMessage(txt))) continue;
+    const clean =
+      m.role === "user" ? extractUserRequestText(txt) ?? txt : txt;
+    recentParts.unshift(`${m.role}: ${truncateChars(clean.replace(/\s+/g, " "), 160)}`);
+  }
+  const recentHint =
+    recentParts.length > 0
+      ? `Recent turn context:\n${recentParts.join("\n")}\n`
+      : "";
+
+  const activeHint =
+    activeStickyGroups.length > 0
+      ? `Currently active sticky MCP groups: ${activeStickyGroups.join(", ")}\n`
+      : "";
+
+  const target = buildUpstreamUrl(options.upstreamBase, "/v1/chat/completions");
+  const reqHeaders = buildHelperAuthHeaders(options.headers, options.upstreamApiKey);
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), options.timeoutMs);
+  const tag = `${options.namespace ?? "default"}/${options.sessionId ?? "?"}`;
+
+  try {
+    const res = await fetch(target, {
+      method: "POST",
+      headers: reqHeaders,
+      signal: controller.signal,
+      body: JSON.stringify({
+        model: summaryModel,
+        stream: false,
+        temperature: 0,
+        max_tokens: 512,
+        messages: [
+          {
+            role: "system",
+            content:
+              'You decide whether the main AI needs any EXTRA MCP tool groups beyond the listed built-in IDE tools for this turn.\nRules:\n1. Return [] for conceptual Q&A, comparisons ("secara konsep", "lebih baik mana", "apa bedanya"), explanations, or casual chat that require NO workspace inspection or command execution — even if technologies like Android/OkHttp/SSE/Compose are mentioned.\n2. Return [] if the already-available built-in IDE tools suffice.\n3. Pick ONLY minimal MCP group names genuinely needed for the user\'s request (keep active groups only if follow-up clearly continues needing them).\nOutput strictly a JSON array of exact group names from the catalog (e.g. ["context-mode","sqz"]), or [].',
+          },
+          {
+            role: "user",
+            content:
+              coreHint +
+              recentHint +
+              activeHint +
+              `User prompt:\n${userText}\n\nOptional external MCP tool groups:\n${catalog.map((c) => c.summary).join("\n")}`,
+          },
+        ],
+      }),
+    });
+    if (!res.ok) {
+      const reason = `HTTP ${res.status}`;
+      diagHeaders["x-stateful-tools-ai"] = "fallback";
+      console.warn(`[stateful-tools] ${tag} fallback (${reason})`);
+      return { groups: [], decisionRan: false, status: "fallback", note: reason };
+    }
+    const data = (await res.json()) as any;
+    const rawOut = extractSummaryResponseText(data);
+    if (!rawOut) {
+      diagHeaders["x-stateful-tools-ai"] = "fallback";
+      console.warn(`[stateful-tools] ${tag} fallback (empty response)`);
+      return { groups: [], decisionRan: false, status: "fallback", note: "empty response" };
+    }
+    const picked = parseHelperSelectedGroups(rawOut, catalog);
+    if (picked === null) {
+      diagHeaders["x-stateful-tools-ai"] = "fallback";
+      console.warn(`[stateful-tools] ${tag} fallback (invalid json)`);
+      return { groups: [], decisionRan: false, status: "fallback", note: "invalid json" };
+    }
+    diagHeaders["x-stateful-tools-ai"] = "ai";
+    diagHeaders["x-stateful-tools-ai-groups"] = picked.join(",");
+    const note = picked.length > 0 ? picked.join(", ") : "none";
+    console.log(`[stateful-tools] ${tag} ai unlocked: ${note}`);
+    return { groups: picked, decisionRan: true, status: "ai", note };
+  } catch (err) {
+    const reason =
+      err instanceof Error && err.name === "AbortError"
+        ? `timeout >${options.timeoutMs}ms`
+        : err instanceof Error
+          ? truncateChars(err.message, 80)
+          : "error";
+    diagHeaders["x-stateful-tools-ai"] = "fallback";
+    console.warn(`[stateful-tools] ${tag} fallback (${reason})`);
+    return { groups: [], decisionRan: false, status: "fallback", note: reason };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 function scheduleBackgroundSummaryRefinement(options: {
   repository: MemoryRepository;
   upstreamBase: string;
@@ -977,12 +1603,13 @@ function scheduleBackgroundSummaryRefinement(options: {
 
   const promptLines = [
     "Merge the previous session summary and newly evicted turns into a dense factual engineering digest (<= 450 words).",
-    "Preserve exact file paths, line numbers, function/class signatures, concrete parameters (e.g. coordinates, commands, flags, APK/package version codes/names), stack traces/errors, decisions, and current goal. Ignore generic IDE/editor persona boilerplate and omit meta-commentary about missing details.",
+    "Normalize typos and rough phrasing into clear technical prose while preserving exact file paths, line numbers, function/class signatures, concrete parameters (e.g. coordinates, commands, flags, APK/package version codes/names), stack traces/errors, decisions, and current goal. Ignore generic IDE/editor persona boilerplate and omit meta-commentary about missing details.",
+    'Strict Evidence Rule: distinguish verified tool outputs from unverified assistant claims. NEVER state that a build, install, test, or fix succeeded if tool output was "(no output)", empty, or showed an error/non-zero exit — label it UNVERIFIED or FAILED even if an assistant message claimed success.',
   ];
   if (options.autoExtractMemories) {
     promptLines.push(
-      'If the newly evicted turns contain durable technical facts, architectural decisions, user preferences, concrete version numbers/device configs, or solved errors worth remembering across sessions, optionally append ONE block at the very end: <memories>[{"type":"decision","key":"short-slug","content":"concise fact","tags":["tag"]}]</memories> (max 5 items; valid types: fact, preference, decision, goal, learning, error, instruction). Omit <memories> if nothing durable.',
-      'If there is clear active engineering work with concrete files, next steps, or blockers, optionally also append ONE handoff block: <checkpoint>{"summary":"1-2 sentence current state","nextSteps":["next step"],"activeFiles":["path"],"blockers":["blocker if any"]}</checkpoint>. Omit <checkpoint> if trivial.',
+      'If the newly evicted turns contain durable technical facts, architectural decisions, user preferences, concrete version numbers/device configs, or solved errors verified by tool output, optionally append ONE block at the very end: <memories>[{"type":"decision","key":"short-slug","content":"concise fact","tags":["tag"]}]</memories> (max 5 items; valid types: fact, preference, decision, goal, learning, error, instruction). Omit <memories> if nothing durable.',
+      'If there is clear active engineering work with concrete files, next steps, or blockers, optionally also append ONE handoff block: <checkpoint>{"summary":"1-2 sentence verified current state","nextSteps":["next step"],"activeFiles":["path"],"blockers":["blocker or UNVERIFIED command"]}</checkpoint>. Record unverified/failed builds/installs as blockers instead of claiming done. Omit <checkpoint> if trivial.',
     );
   }
   promptLines.push(
@@ -1248,6 +1875,8 @@ function applyDynamicTools(options: {
   normalized: NormalizedMessage[];
   bypassTools: boolean;
   dynamicToolsConfig: DynamicToolsConfig;
+  llmSelectedGroups?: string[];
+  llmToolsDecisionRan?: boolean;
   diagHeaders: Record<string, string>;
 }): {
   toolsOriginalTokens: number;
@@ -1302,6 +1931,8 @@ function applyDynamicTools(options: {
     stickyToolNames: state?.activeTools ?? [],
     stickyLastUsed: state?.toolLastUsed ?? {},
     currentRequestSeq: (state?.requestsTotal ?? 0) + 1,
+    llmSelectedGroups: options.llmSelectedGroups,
+    llmToolsDecisionRan: options.llmToolsDecisionRan,
     config: dynamicToolsConfig,
   });
 
@@ -1330,6 +1961,95 @@ function applyDynamicTools(options: {
   };
 }
 
+async function prepareTurnAssistance(options: {
+  repository: MemoryRepository;
+  namespace: string;
+  sessionId: string;
+  existingState?: SessionStateRecord;
+  payload: any;
+  format: ToolFormat;
+  forwardedMessages: any[];
+  normalized: NormalizedMessage[];
+  bypassTools: boolean;
+  dynamicToolsConfig: DynamicToolsConfig;
+  llmDynamicTools: boolean;
+  rewriteUserPrompt: boolean;
+  summaryModel?: string;
+  upstreamBase: string;
+  upstreamApiKey?: string;
+  headers: Record<string, string>;
+  timeoutMs: number;
+  diagHeaders: Record<string, string>;
+}) {
+  const existingState =
+    options.existingState ??
+    options.repository.getSessionState(options.namespace, options.sessionId);
+  const activeStickyGroups = Array.from(
+    new Set(
+      (existingState?.activeTools ?? [])
+        .map((t) => detectToolGroup(t).group)
+        .filter((g) => g && g !== "core"),
+    ),
+  );
+
+  const [rw, toolSel] = await Promise.all([
+    maybeRewriteLastUserPrompt({
+      messages: options.forwardedMessages,
+      format: options.format,
+      enabled: options.rewriteUserPrompt,
+      summaryModel: options.summaryModel,
+      namespace: options.namespace,
+      sessionId: options.sessionId,
+      upstreamBase: options.upstreamBase,
+      upstreamApiKey: options.upstreamApiKey,
+      headers: options.headers,
+      timeoutMs: options.timeoutMs,
+      diagHeaders: options.diagHeaders,
+    }),
+    selectToolGroupsWithHelperModel({
+      messages: options.forwardedMessages,
+      normalized: options.normalized,
+      format: options.format,
+      tools: options.payload.tools,
+      dynamicToolsConfig: options.dynamicToolsConfig,
+      activeStickyGroups,
+      enabled: options.llmDynamicTools,
+      bypassTools: options.bypassTools,
+      summaryModel: options.summaryModel,
+      namespace: options.namespace,
+      sessionId: options.sessionId,
+      upstreamBase: options.upstreamBase,
+      upstreamApiKey: options.upstreamApiKey,
+      headers: options.headers,
+      timeoutMs: options.timeoutMs,
+      diagHeaders: options.diagHeaders,
+    }),
+  ]);
+
+  const toolRes = applyDynamicTools({
+    repository: options.repository,
+    namespace: options.namespace,
+    sessionId: options.sessionId,
+    existingState,
+    payload: options.payload,
+    format: options.format,
+    forwardedMessages: options.forwardedMessages,
+    normalized: options.normalized,
+    bypassTools: options.bypassTools,
+    dynamicToolsConfig: options.dynamicToolsConfig,
+    llmSelectedGroups: toolSel.groups,
+    llmToolsDecisionRan: toolSel.decisionRan,
+    diagHeaders: options.diagHeaders,
+  });
+
+  return {
+    rw,
+    toolRes,
+    toolSelectStatus: toolSel.status,
+    toolSelectNote: toolSel.note,
+  };
+}
+
 export function createStatefulProxyServer(
   repository: MemoryRepository,
   config: StatefulProxyConfig,
@@ -1353,6 +2073,12 @@ export function createStatefulProxyServer(
       : savedSettings.summaryModel || undefined;
   let autoExtractMemories: boolean =
     savedSettings.autoExtractMemories ?? config.autoExtractMemories ?? true;
+  let rewriteUserPrompt: boolean =
+    savedSettings.rewriteUserPrompt ?? config.rewriteUserPrompt ?? false;
+  let llmDynamicTools: boolean =
+    savedSettings.llmDynamicTools ?? config.llmDynamicTools ?? true;
+  const promptRewriteTimeoutMs =
+    config.promptRewriteTimeoutMs ?? DEFAULT_PROMPT_REWRITE_TIMEOUT_MS;
   let embeddingModel: string | undefined =
     savedSettings.embeddingModel === undefined
       ? config.embeddingModel
@@ -1366,7 +2092,7 @@ export function createStatefulProxyServer(
     minToolsTokenThreshold:
       config.minToolsTokenThreshold ?? DEFAULT_MIN_TOOLS_TOKENS,
     toolTtlRequests: config.toolTtlRequests ?? DEFAULT_TOOL_TTL_REQUESTS,
-    alwaysKeepPatterns: config.alwaysKeepTools ?? [],
+    alwaysKeepPatterns: config.alwaysKeepTools ?? DEFAULT_ALWAYS_KEEP_TOOLS,
   };
 
   const maxSessionsPerNamespace = config.maxSessionsPerNamespace ?? 50;
@@ -1412,8 +2138,10 @@ export function createStatefulProxyServer(
     contextTokenBudget,
     summaryModel: summaryModel ?? null,
     autoExtractMemories,
+    rewriteUserPrompt,
     embeddingModel: embeddingModel ?? null,
     dynamicTools: dynamicToolsConfig.enabled,
+    llmDynamicTools,
     maxTools: dynamicToolsConfig.maxTools,
     minToolsToFilter: dynamicToolsConfig.minToolsToFilter,
     maxSessionsPerNamespace,
@@ -1589,6 +2317,9 @@ export function createStatefulProxyServer(
         if (typeof parsed.dynamicTools === "boolean") {
           patch.dynamicTools = parsed.dynamicTools;
         }
+        if (typeof parsed.llmDynamicTools === "boolean") {
+          patch.llmDynamicTools = parsed.llmDynamicTools;
+        }
         if (typeof parsed.maxTools === "number" && Number.isFinite(parsed.maxTools)) {
           patch.maxTools = Math.max(4, Math.min(128, Math.round(parsed.maxTools)));
         }
@@ -1607,6 +2338,9 @@ export function createStatefulProxyServer(
         if (typeof parsed.autoExtractMemories === "boolean") {
           patch.autoExtractMemories = parsed.autoExtractMemories;
         }
+        if (typeof parsed.rewriteUserPrompt === "boolean") {
+          patch.rewriteUserPrompt = parsed.rewriteUserPrompt;
+        }
         if ("embeddingModel" in parsed) {
           patch.embeddingModel =
             typeof parsed.embeddingModel === "string" && parsed.embeddingModel.trim()
@@ -1621,6 +2355,9 @@ export function createStatefulProxyServer(
         if (saved.dynamicTools !== undefined) {
           dynamicToolsConfig.enabled = saved.dynamicTools;
         }
+        if (saved.llmDynamicTools !== undefined) {
+          llmDynamicTools = saved.llmDynamicTools;
+        }
         if (saved.maxTools !== undefined) {
           dynamicToolsConfig.maxTools = saved.maxTools;
         }
@@ -1632,6 +2369,9 @@ export function createStatefulProxyServer(
         }
         if (saved.autoExtractMemories !== undefined) {
           autoExtractMemories = saved.autoExtractMemories;
+        }
+        if (saved.rewriteUserPrompt !== undefined) {
+          rewriteUserPrompt = saved.rewriteUserPrompt;
         }
         if (saved.embeddingModel !== undefined) {
           embeddingModel = saved.embeddingModel || undefined;
@@ -1745,10 +2485,12 @@ export function createStatefulProxyServer(
             }
 
             const normalized = normalizeOpenAIMessages(nonSystemMsgs);
+            const bootstrapCount = countLeadingBootstrapMessages(normalized);
             const sessionId = deriveSessionId(
               route.namespace,
               normalized,
               route.sessionId,
+              extractOpenAISystemText(systemMsgs),
             );
             diagHeaders["x-stateful-session"] = sessionId;
 
@@ -1763,10 +2505,10 @@ export function createStatefulProxyServer(
             diagHeaders["x-stateful-original-tokens-est"] = String(originalTokens);
 
             if (
-              nonSystemMsgs.length <= recentMessages ||
+              nonSystemMsgs.length <= recentMessages + bootstrapCount ||
               originalTokens <= passThroughTokenBudget
             ) {
-              const toolRes = applyDynamicTools({
+              const { rw, toolRes, toolSelectStatus, toolSelectNote } = await prepareTurnAssistance({
                 repository,
                 namespace: route.namespace,
                 sessionId,
@@ -1776,19 +2518,36 @@ export function createStatefulProxyServer(
                 normalized,
                 bypassTools,
                 dynamicToolsConfig,
+                llmDynamicTools,
+                rewriteUserPrompt,
+                summaryModel,
+                upstreamBase,
+                upstreamApiKey: config.upstreamApiKey,
+                headers: forwardHeaders,
+                timeoutMs: promptRewriteTimeoutMs,
                 diagHeaders,
               });
+              const extraContext = buildPassthroughExtraContext({
+                repository,
+                namespace: route.namespace,
+                normalized,
+                recentSlice: nonSystemMsgs,
+                format: "openai-chat",
+                hiddenGroupsNotice: toolRes.hiddenGroupsNotice,
+                contextTokenBudget,
+              });
               let extraNoticeTokens = 0;
-              if (toolRes.modified) {
-                const nextSystem = injectContextIntoOpenAISystem(
-                  systemMsgs,
-                  toolRes.hiddenGroupsNotice,
-                );
-                extraNoticeTokens = estimateTokens(toolRes.hiddenGroupsNotice);
+              if (extraContext || toolRes.modified || rw.modified) {
+                const nextSystem = extraContext
+                  ? injectContextIntoOpenAISystem(systemMsgs, extraContext)
+                  : systemMsgs;
+                if (extraContext) {
+                  extraNoticeTokens = estimateTokens(extraContext);
+                }
                 outboundBody = Buffer.from(
                   JSON.stringify({
                     ...payload,
-                    messages: [...nextSystem, ...nonSystemMsgs],
+                    messages: [...nextSystem, ...rw.messages],
                   }),
                   "utf8",
                 );
@@ -1812,6 +2571,10 @@ export function createStatefulProxyServer(
                 endpoint: route.upstreamPath,
                 mode: "passthrough-short",
                 model: typeof payload.model === "string" ? payload.model : "",
+                promptRewriteStatus: rw.rewriteStatus,
+                promptRewriteNote: rw.rewriteNote,
+                toolSelectStatus,
+                toolSelectNote,
               });
             } else {
               const cutIdx = findSafeOpenAICutIndex(
@@ -1821,8 +2584,8 @@ export function createStatefulProxyServer(
                 recentTokenBudget,
               );
 
-              if (cutIdx <= 0) {
-                const toolRes = applyDynamicTools({
+              if (cutIdx <= bootstrapCount) {
+                const { rw, toolRes, toolSelectStatus, toolSelectNote } = await prepareTurnAssistance({
                   repository,
                   namespace: route.namespace,
                   sessionId,
@@ -1832,19 +2595,36 @@ export function createStatefulProxyServer(
                   normalized,
                   bypassTools,
                   dynamicToolsConfig,
+                  llmDynamicTools,
+                  rewriteUserPrompt,
+                  summaryModel,
+                  upstreamBase,
+                  upstreamApiKey: config.upstreamApiKey,
+                  headers: forwardHeaders,
+                  timeoutMs: promptRewriteTimeoutMs,
                   diagHeaders,
                 });
+                const extraContext = buildPassthroughExtraContext({
+                  repository,
+                  namespace: route.namespace,
+                  normalized,
+                  recentSlice: nonSystemMsgs,
+                  format: "openai-chat",
+                  hiddenGroupsNotice: toolRes.hiddenGroupsNotice,
+                  contextTokenBudget,
+                });
                 let extraNoticeTokens = 0;
-                if (toolRes.modified) {
-                  const nextSystem = injectContextIntoOpenAISystem(
-                    systemMsgs,
-                    toolRes.hiddenGroupsNotice,
-                  );
-                  extraNoticeTokens = estimateTokens(toolRes.hiddenGroupsNotice);
+                if (extraContext || toolRes.modified || rw.modified) {
+                  const nextSystem = extraContext
+                    ? injectContextIntoOpenAISystem(systemMsgs, extraContext)
+                    : systemMsgs;
+                  if (extraContext) {
+                    extraNoticeTokens = estimateTokens(extraContext);
+                  }
                   outboundBody = Buffer.from(
                     JSON.stringify({
                       ...payload,
-                      messages: [...nextSystem, ...nonSystemMsgs],
+                      messages: [...nextSystem, ...rw.messages],
                     }),
                     "utf8",
                   );
@@ -1868,6 +2648,10 @@ export function createStatefulProxyServer(
                   endpoint: route.upstreamPath,
                   mode: "passthrough-boundary",
                   model: typeof payload.model === "string" ? payload.model : "",
+                  promptRewriteStatus: rw.rewriteStatus,
+                  promptRewriteNote: rw.rewriteNote,
+                  toolSelectStatus,
+                  toolSelectNote,
                 });
               } else {
                 let state = repository.getSessionState(route.namespace, sessionId);
@@ -1956,7 +2740,7 @@ export function createStatefulProxyServer(
                   ? [pinnedUserMsg, ...recentSlice]
                   : recentSlice;
 
-                const toolRes = applyDynamicTools({
+                const { rw, toolRes, toolSelectStatus, toolSelectNote } = await prepareTurnAssistance({
                   repository,
                   namespace: route.namespace,
                   sessionId,
@@ -1967,22 +2751,35 @@ export function createStatefulProxyServer(
                   normalized,
                   bypassTools,
                   dynamicToolsConfig,
+                  llmDynamicTools,
+                  rewriteUserPrompt,
+                  summaryModel,
+                  upstreamBase,
+                  upstreamApiKey: config.upstreamApiKey,
+                  headers: forwardHeaders,
+                  timeoutMs: promptRewriteTimeoutMs,
                   diagHeaders,
                 });
                 const loopWarning = detectToolLoopWarning(recentSlice, "openai-chat");
+                const groundingWarning = detectGroundingWarning(recentSlice, "openai-chat");
                 const finalContextText = joinContextSections(
                   contextText,
                   toolRes.hiddenGroupsNotice,
                   loopWarning,
+                  groundingWarning,
                 );
-
+                const pinnedBootstrapMsgs =
+                  bootstrapCount > 0 ? nonSystemMsgs.slice(0, bootstrapCount) : [];
+                if (bootstrapCount > 0) {
+                  diagHeaders["x-stateful-bootstrap-pinned"] = String(bootstrapCount);
+                }
                 const nextSystem = injectContextIntoOpenAISystem(
                   systemMsgs,
                   finalContextText,
                 );
                 const rewrittenPayload = {
                   ...payload,
-                  messages: [...nextSystem, ...forwardedRecent],
+                  messages: [...nextSystem, ...pinnedBootstrapMsgs, ...rw.messages],
                 };
                 outboundBody = Buffer.from(JSON.stringify(rewrittenPayload), "utf8");
 
@@ -1992,12 +2789,17 @@ export function createStatefulProxyServer(
                 );
                 const totalOriginal = originalTokens + toolRes.toolsOriginalTokens;
                 const sentTokens =
-                  estimateTokens(finalContextText) + recentTokens + toolRes.toolsSentTokens;
+                  sumBootstrapTokens(normalized, bootstrapCount) +
+                  estimateTokens(finalContextText) +
+                  recentTokens +
+                  toolRes.toolsSentTokens;
                 const savedTokens = Math.max(0, totalOriginal - sentTokens);
 
                 diagHeaders["x-stateful-mode"] = "compacted";
                 diagHeaders["x-stateful-original-tokens-est"] = String(totalOriginal);
-                diagHeaders["x-stateful-sent-messages"] = String(forwardedRecent.length);
+                diagHeaders["x-stateful-sent-messages"] = String(
+                  pinnedBootstrapMsgs.length + forwardedRecent.length,
+                );
                 diagHeaders["x-stateful-sent-tokens-est"] = String(sentTokens);
                 diagHeaders["x-stateful-saved-tokens-est"] = String(savedTokens);
 
@@ -2012,16 +2814,22 @@ export function createStatefulProxyServer(
                   endpoint: route.upstreamPath,
                   mode: "compacted",
                   model: typeof payload.model === "string" ? payload.model : "",
+                  promptRewriteStatus: rw.rewriteStatus,
+                  promptRewriteNote: rw.rewriteNote,
+                  toolSelectStatus,
+                  toolSelectNote,
                 });
               }
             }
           } else if (isAnthropicMessages && Array.isArray(payload.messages)) {
             const nonSystemMsgs = payload.messages;
             const normalized = normalizeAnthropicMessages(nonSystemMsgs);
+            const bootstrapCount = countLeadingBootstrapMessages(normalized);
             const sessionId = deriveSessionId(
               route.namespace,
               normalized,
               route.sessionId,
+              extractAnthropicSystemText(payload.system),
             );
             diagHeaders["x-stateful-session"] = sessionId;
 
@@ -2036,10 +2844,10 @@ export function createStatefulProxyServer(
             diagHeaders["x-stateful-original-tokens-est"] = String(originalTokens);
 
             if (
-              nonSystemMsgs.length <= recentMessages ||
+              nonSystemMsgs.length <= recentMessages + bootstrapCount ||
               originalTokens <= passThroughTokenBudget
             ) {
-              const toolRes = applyDynamicTools({
+              const { rw, toolRes, toolSelectStatus, toolSelectNote } = await prepareTurnAssistance({
                 repository,
                 namespace: route.namespace,
                 sessionId,
@@ -2049,18 +2857,41 @@ export function createStatefulProxyServer(
                 normalized,
                 bypassTools,
                 dynamicToolsConfig,
+                llmDynamicTools,
+                rewriteUserPrompt,
+                summaryModel,
+                upstreamBase,
+                upstreamApiKey: config.upstreamApiKey,
+                headers: forwardHeaders,
+                timeoutMs: promptRewriteTimeoutMs,
                 diagHeaders,
               });
+              const extraContext = buildPassthroughExtraContext({
+                repository,
+                namespace: route.namespace,
+                normalized,
+                recentSlice: nonSystemMsgs,
+                format: "anthropic",
+                hiddenGroupsNotice: toolRes.hiddenGroupsNotice,
+                contextTokenBudget,
+              });
               let extraNoticeTokens = 0;
-              if (toolRes.modified) {
-                extraNoticeTokens = estimateTokens(toolRes.hiddenGroupsNotice);
+              if (extraContext || toolRes.modified || rw.modified) {
+                if (extraContext) {
+                  extraNoticeTokens = estimateTokens(extraContext);
+                }
                 outboundBody = Buffer.from(
                   JSON.stringify({
                     ...payload,
-                    system: injectContextIntoAnthropicSystem(
-                      payload.system,
-                      toolRes.hiddenGroupsNotice,
-                    ),
+                    ...(extraContext
+                      ? {
+                          system: injectContextIntoAnthropicSystem(
+                            payload.system,
+                            extraContext,
+                          ),
+                        }
+                      : {}),
+                    messages: rw.messages,
                   }),
                   "utf8",
                 );
@@ -2084,6 +2915,10 @@ export function createStatefulProxyServer(
                 endpoint: route.upstreamPath,
                 mode: "passthrough-short",
                 model: typeof payload.model === "string" ? payload.model : "",
+                promptRewriteStatus: rw.rewriteStatus,
+                promptRewriteNote: rw.rewriteNote,
+                toolSelectStatus,
+                toolSelectNote,
               });
             } else {
               const cutIdx = findSafeAnthropicCutIndex(
@@ -2093,8 +2928,8 @@ export function createStatefulProxyServer(
                 recentTokenBudget,
               );
 
-              if (cutIdx <= 0) {
-                const toolRes = applyDynamicTools({
+              if (cutIdx <= bootstrapCount) {
+                const { rw, toolRes, toolSelectStatus, toolSelectNote } = await prepareTurnAssistance({
                   repository,
                   namespace: route.namespace,
                   sessionId,
@@ -2104,18 +2939,41 @@ export function createStatefulProxyServer(
                   normalized,
                   bypassTools,
                   dynamicToolsConfig,
+                  llmDynamicTools,
+                  rewriteUserPrompt,
+                  summaryModel,
+                  upstreamBase,
+                  upstreamApiKey: config.upstreamApiKey,
+                  headers: forwardHeaders,
+                  timeoutMs: promptRewriteTimeoutMs,
                   diagHeaders,
                 });
+                const extraContext = buildPassthroughExtraContext({
+                  repository,
+                  namespace: route.namespace,
+                  normalized,
+                  recentSlice: nonSystemMsgs,
+                  format: "anthropic",
+                  hiddenGroupsNotice: toolRes.hiddenGroupsNotice,
+                  contextTokenBudget,
+                });
                 let extraNoticeTokens = 0;
-                if (toolRes.modified) {
-                  extraNoticeTokens = estimateTokens(toolRes.hiddenGroupsNotice);
+                if (extraContext || toolRes.modified || rw.modified) {
+                  if (extraContext) {
+                    extraNoticeTokens = estimateTokens(extraContext);
+                  }
                   outboundBody = Buffer.from(
                     JSON.stringify({
                       ...payload,
-                      system: injectContextIntoAnthropicSystem(
-                        payload.system,
-                        toolRes.hiddenGroupsNotice,
-                      ),
+                      ...(extraContext
+                        ? {
+                            system: injectContextIntoAnthropicSystem(
+                              payload.system,
+                              extraContext,
+                            ),
+                          }
+                        : {}),
+                      messages: rw.messages,
                     }),
                     "utf8",
                   );
@@ -2139,6 +2997,10 @@ export function createStatefulProxyServer(
                   endpoint: route.upstreamPath,
                   mode: "passthrough-boundary",
                   model: typeof payload.model === "string" ? payload.model : "",
+                  promptRewriteStatus: rw.rewriteStatus,
+                  promptRewriteNote: rw.rewriteNote,
+                  toolSelectStatus,
+                  toolSelectNote,
                 });
               } else {
                 let state = repository.getSessionState(route.namespace, sessionId);
@@ -2214,7 +3076,7 @@ export function createStatefulProxyServer(
                 const contextText = activeEvicted
                   ? appendActiveRequestToContext(pack.text, activeUser.text)
                   : pack.text;
-                const toolRes = applyDynamicTools({
+                const { rw, toolRes, toolSelectStatus, toolSelectNote } = await prepareTurnAssistance({
                   repository,
                   namespace: route.namespace,
                   sessionId,
@@ -2225,18 +3087,32 @@ export function createStatefulProxyServer(
                   normalized,
                   bypassTools,
                   dynamicToolsConfig,
+                  llmDynamicTools,
+                  rewriteUserPrompt,
+                  summaryModel,
+                  upstreamBase,
+                  upstreamApiKey: config.upstreamApiKey,
+                  headers: forwardHeaders,
+                  timeoutMs: promptRewriteTimeoutMs,
                   diagHeaders,
                 });
                 const loopWarning = detectToolLoopWarning(recentSlice, "anthropic");
+                const groundingWarning = detectGroundingWarning(recentSlice, "anthropic");
                 const finalContextText = joinContextSections(
                   contextText,
                   toolRes.hiddenGroupsNotice,
                   loopWarning,
+                  groundingWarning,
                 );
+                const pinnedBootstrapMsgs =
+                  bootstrapCount > 0 ? nonSystemMsgs.slice(0, bootstrapCount) : [];
+                if (bootstrapCount > 0) {
+                  diagHeaders["x-stateful-bootstrap-pinned"] = String(bootstrapCount);
+                }
                 const rewrittenPayload = {
                   ...payload,
                   system: injectContextIntoAnthropicSystem(payload.system, finalContextText),
-                  messages: recentSlice,
+                  messages: [...pinnedBootstrapMsgs, ...rw.messages],
                 };
                 outboundBody = Buffer.from(JSON.stringify(rewrittenPayload), "utf8");
 
@@ -2246,12 +3122,17 @@ export function createStatefulProxyServer(
                 );
                 const totalOriginal = originalTokens + toolRes.toolsOriginalTokens;
                 const sentTokens =
-                  estimateTokens(finalContextText) + recentTokens + toolRes.toolsSentTokens;
+                  sumBootstrapTokens(normalized, bootstrapCount) +
+                  estimateTokens(finalContextText) +
+                  recentTokens +
+                  toolRes.toolsSentTokens;
                 const savedTokens = Math.max(0, totalOriginal - sentTokens);
 
                 diagHeaders["x-stateful-mode"] = "compacted";
                 diagHeaders["x-stateful-original-tokens-est"] = String(totalOriginal);
-                diagHeaders["x-stateful-sent-messages"] = String(recentSlice.length);
+                diagHeaders["x-stateful-sent-messages"] = String(
+                  pinnedBootstrapMsgs.length + recentSlice.length,
+                );
                 diagHeaders["x-stateful-sent-tokens-est"] = String(sentTokens);
                 diagHeaders["x-stateful-saved-tokens-est"] = String(savedTokens);
 
@@ -2266,6 +3147,10 @@ export function createStatefulProxyServer(
                   endpoint: route.upstreamPath,
                   mode: "compacted",
                   model: typeof payload.model === "string" ? payload.model : "",
+                  promptRewriteStatus: rw.rewriteStatus,
+                  promptRewriteNote: rw.rewriteNote,
+                  toolSelectStatus,
+                  toolSelectNote,
                 });
               }
             }
@@ -2279,10 +3164,12 @@ export function createStatefulProxyServer(
             );
             if (msgItems.length === payload.input.length && msgItems.length > 0) {
               const normalized = normalizeOpenAIMessages(msgItems);
+              const bootstrapCount = countLeadingBootstrapMessages(normalized);
               const sessionId = deriveSessionId(
                 route.namespace,
                 normalized,
                 route.sessionId,
+                typeof payload.instructions === "string" ? payload.instructions : "",
               );
               diagHeaders["x-stateful-session"] = sessionId;
               repository.syncSessionTurns({
@@ -2293,11 +3180,11 @@ export function createStatefulProxyServer(
 
               const originalTokens = normalized.reduce((sum, m) => sum + m.tokenEst, 0);
               const cutIdx =
-                msgItems.length > recentMessages &&
+                msgItems.length > recentMessages + bootstrapCount &&
                 originalTokens > passThroughTokenBudget
                   ? Math.max(0, msgItems.length - recentMessages)
                   : 0;
-              if (cutIdx > 0) {
+              if (cutIdx > bootstrapCount) {
                 let state = repository.getSessionState(route.namespace, sessionId);
                 const lastCompactedSeq = state?.lastCompactedSeq ?? -1;
                 if (cutIdx - 1 > lastCompactedSeq) {
@@ -2374,7 +3261,7 @@ export function createStatefulProxyServer(
                 const forwardedRecent = pinnedUserMsg
                   ? [pinnedUserMsg, ...recentSlice]
                   : recentSlice;
-                const toolRes = applyDynamicTools({
+                const { rw, toolRes, toolSelectStatus, toolSelectNote } = await prepareTurnAssistance({
                   repository,
                   namespace: route.namespace,
                   sessionId,
@@ -2385,14 +3272,28 @@ export function createStatefulProxyServer(
                   normalized,
                   bypassTools,
                   dynamicToolsConfig,
+                  llmDynamicTools,
+                  rewriteUserPrompt,
+                  summaryModel,
+                  upstreamBase,
+                  upstreamApiKey: config.upstreamApiKey,
+                  headers: forwardHeaders,
+                  timeoutMs: promptRewriteTimeoutMs,
                   diagHeaders,
                 });
                 const loopWarning = detectToolLoopWarning(recentSlice, "openai-responses");
+                const groundingWarning = detectGroundingWarning(recentSlice, "openai-responses");
                 const finalContextText = joinContextSections(
                   contextText,
                   toolRes.hiddenGroupsNotice,
                   loopWarning,
+                  groundingWarning,
                 );
+                const pinnedBootstrapMsgs =
+                  bootstrapCount > 0 ? msgItems.slice(0, bootstrapCount) : [];
+                if (bootstrapCount > 0) {
+                  diagHeaders["x-stateful-bootstrap-pinned"] = String(bootstrapCount);
+                }
                 const nextInstructions = payload.instructions
                   ? `${String(payload.instructions)}\n\n---\n${finalContextText}`
                   : finalContextText;
@@ -2400,7 +3301,7 @@ export function createStatefulProxyServer(
                   JSON.stringify({
                     ...payload,
                     instructions: nextInstructions,
-                    input: forwardedRecent,
+                    input: [...pinnedBootstrapMsgs, ...rw.messages],
                   }),
                   "utf8",
                 );
@@ -2411,7 +3312,10 @@ export function createStatefulProxyServer(
                   (pinnedUserMsg ? estimateTokens(pinnedUserMsg.content) : 0);
                 const totalOriginal = originalTokens + toolRes.toolsOriginalTokens;
                 const sentTokens =
-                  estimateTokens(finalContextText) + recentTokens + toolRes.toolsSentTokens;
+                  sumBootstrapTokens(normalized, bootstrapCount) +
+                  estimateTokens(finalContextText) +
+                  recentTokens +
+                  toolRes.toolsSentTokens;
                 diagHeaders["x-stateful-mode"] = "compacted";
                 diagHeaders["x-stateful-original-tokens-est"] = String(totalOriginal);
                 diagHeaders["x-stateful-sent-tokens-est"] = String(sentTokens);
@@ -2429,9 +3333,13 @@ export function createStatefulProxyServer(
                   endpoint: route.upstreamPath,
                   mode: "compacted",
                   model: typeof payload.model === "string" ? payload.model : "",
+                  promptRewriteStatus: rw.rewriteStatus,
+                  promptRewriteNote: rw.rewriteNote,
+                  toolSelectStatus,
+                  toolSelectNote,
                 });
               } else {
-                const toolRes = applyDynamicTools({
+                const { rw, toolRes, toolSelectStatus, toolSelectNote } = await prepareTurnAssistance({
                   repository,
                   namespace: route.namespace,
                   sessionId,
@@ -2441,18 +3349,38 @@ export function createStatefulProxyServer(
                   normalized,
                   bypassTools,
                   dynamicToolsConfig,
+                  llmDynamicTools,
+                  rewriteUserPrompt,
+                  summaryModel,
+                  upstreamBase,
+                  upstreamApiKey: config.upstreamApiKey,
+                  headers: forwardHeaders,
+                  timeoutMs: promptRewriteTimeoutMs,
                   diagHeaders,
                 });
+                const extraContext = buildPassthroughExtraContext({
+                  repository,
+                  namespace: route.namespace,
+                  normalized,
+                  recentSlice: msgItems,
+                  format: "openai-responses",
+                  hiddenGroupsNotice: toolRes.hiddenGroupsNotice,
+                  contextTokenBudget,
+                });
                 let extraNoticeTokens = 0;
-                if (toolRes.modified) {
-                  extraNoticeTokens = estimateTokens(toolRes.hiddenGroupsNotice);
-                  const nextInstructions = payload.instructions
-                    ? `${String(payload.instructions)}\n\n---\n${toolRes.hiddenGroupsNotice}`
-                    : toolRes.hiddenGroupsNotice;
+                if (extraContext || toolRes.modified || rw.modified) {
+                  let nextInstructions = payload.instructions;
+                  if (extraContext) {
+                    extraNoticeTokens = estimateTokens(extraContext);
+                    nextInstructions = payload.instructions
+                      ? `${String(payload.instructions)}\n\n---\n${extraContext}`
+                      : extraContext;
+                  }
                   outboundBody = Buffer.from(
                     JSON.stringify({
                       ...payload,
-                      instructions: nextInstructions,
+                      ...(extraContext ? { instructions: nextInstructions } : {}),
+                      input: rw.messages,
                     }),
                     "utf8",
                   );
@@ -2476,6 +3404,10 @@ export function createStatefulProxyServer(
                   endpoint: route.upstreamPath,
                   mode: "passthrough-short",
                   model: typeof payload.model === "string" ? payload.model : "",
+                  promptRewriteStatus: rw.rewriteStatus,
+                  promptRewriteNote: rw.rewriteNote,
+                  toolSelectStatus,
+                  toolSelectNote,
                 });
               }
             }

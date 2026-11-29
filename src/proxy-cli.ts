@@ -45,22 +45,32 @@ const proxy = createStatefulProxyServer(repository, {
   passThroughTokenBudget: parseIntEnv("STATEFUL_PROXY_PASSTHROUGH_TOKENS", 4800),
   contextTokenBudget: parseIntEnv("STATEFUL_PROXY_CONTEXT_TOKENS", 1800),
   maxSummaryChars: parseIntEnv("STATEFUL_PROXY_MAX_SUMMARY_CHARS", 2800),
-  maxOldToolChars: parseIntEnv("STATEFUL_PROXY_MAX_OLD_TOOL_CHARS", 3500),
+  maxOldToolChars: parseIntEnv("STATEFUL_PROXY_MAX_OLD_TOOL_CHARS", 4500),
   summaryModel: process.env.STATEFUL_PROXY_SUMMARY_MODEL || undefined,
   autoExtractMemories:
     process.env.STATEFUL_PROXY_AUTO_EXTRACT_MEMORIES !== "false" &&
     process.env.STATEFUL_PROXY_AUTO_EXTRACT_MEMORIES !== "0",
+  rewriteUserPrompt:
+    process.env.STATEFUL_PROXY_REWRITE_USER_PROMPT === "true" ||
+    process.env.STATEFUL_PROXY_REWRITE_USER_PROMPT === "1",
+  promptRewriteTimeoutMs: parseIntEnv("STATEFUL_PROXY_REWRITE_TIMEOUT_MS", 4000),
   embeddingModel: process.env.STATEFUL_PROXY_EMBEDDING_MODEL || undefined,
   enabled: process.env.STATEFUL_PROXY_ENABLED !== "false",
   requestTimeoutMs: parseIntEnv("STATEFUL_PROXY_TIMEOUT_MS", 180_000),
   dynamicTools:
     process.env.STATEFUL_PROXY_DYNAMIC_TOOLS !== "false" &&
     process.env.STATEFUL_PROXY_DYNAMIC_TOOLS !== "0",
+  llmDynamicTools:
+    process.env.STATEFUL_PROXY_LLM_DYNAMIC_TOOLS !== "false" &&
+    process.env.STATEFUL_PROXY_LLM_DYNAMIC_TOOLS !== "0",
   maxTools: parseIntEnv("STATEFUL_PROXY_MAX_TOOLS", 32),
   minToolsToFilter: parseIntEnv("STATEFUL_PROXY_MIN_TOOLS_TO_FILTER", 20),
   minToolsTokenThreshold: parseIntEnv("STATEFUL_PROXY_MIN_TOOLS_TOKENS", 2500),
-  toolTtlRequests: parseIntEnv("STATEFUL_PROXY_TOOL_TTL", 8),
-  alwaysKeepTools: parseListEnv("STATEFUL_PROXY_ALWAYS_KEEP_TOOLS"),
+  toolTtlRequests: parseIntEnv("STATEFUL_PROXY_TOOL_TTL", 6),
+  alwaysKeepTools:
+    process.env.STATEFUL_PROXY_ALWAYS_KEEP_TOOLS !== undefined
+      ? parseListEnv("STATEFUL_PROXY_ALWAYS_KEEP_TOOLS")
+      : undefined,
   maxSessionsPerNamespace: parseIntEnv("STATEFUL_PROXY_MAX_SESSIONS", 50),
   maxSessionAgeDays: parseIntEnv("STATEFUL_PROXY_SESSION_MAX_AGE_DAYS", 30),
 });

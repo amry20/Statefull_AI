@@ -98,15 +98,17 @@ test("migrates v1 database to v5 without losing rows and persists proxy_settings
 
     const repo = new MemoryRepository(dbPath);
     const stats = repo.getStats("legacy");
-    assert.equal(stats.schemaVersion, 8);
+    assert.equal(stats.schemaVersion, 10);
     assert.equal(stats.stats[0].memoriesTotal, 1);
     assert.equal(repo.recall("legacy", "calibration", 8).length, 1);
 
     repo.saveProxySettings({
       summaryModel: "commandcode/cheap-mini",
       dynamicTools: false,
+      llmDynamicTools: false,
       maxTools: 44,
       autoExtractMemories: false,
+      rewriteUserPrompt: true,
       embeddingModel: "text-embedding-3-small",
     });
     repo.close();
@@ -115,8 +117,10 @@ test("migrates v1 database to v5 without losing rows and persists proxy_settings
     const loaded = reopened.getProxySettings();
     assert.equal(loaded.summaryModel, "commandcode/cheap-mini");
     assert.equal(loaded.dynamicTools, false);
+    assert.equal(loaded.llmDynamicTools, false);
     assert.equal(loaded.maxTools, 44);
     assert.equal(loaded.autoExtractMemories, false);
+    assert.equal(loaded.rewriteUserPrompt, true);
     assert.equal(loaded.embeddingModel, "text-embedding-3-small");
     reopened.close();
   } finally {

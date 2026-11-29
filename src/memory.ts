@@ -118,16 +118,22 @@ export interface RequestLogRecord {
   toolsOriginal: number;
   toolsSent: number;
   toolsSavedTokens: number;
+  promptRewriteStatus: string;
+  promptRewriteNote: string;
+  toolSelectStatus: string;
+  toolSelectNote: string;
   createdAt: string;
 }
 
 export interface ProxyRuntimeOverrides {
   summaryModel?: string | null;
   dynamicTools?: boolean;
+  llmDynamicTools?: boolean;
   maxTools?: number;
   recentMessages?: number;
   contextTokenBudget?: number;
   autoExtractMemories?: boolean;
+  rewriteUserPrompt?: boolean;
   embeddingModel?: string | null;
 }
 
@@ -621,6 +627,50 @@ export class MemoryRepository {
             ON request_logs(namespace, id DESC);
           INSERT OR IGNORE INTO schema_migrations(version, applied_at)
           VALUES (8, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'));
+        `);
+      });
+    }
+
+    if (currentVersion < 9) {
+      this.withTransaction(() => {
+        const logCols = this.db
+          .prepare("PRAGMA table_info(request_logs)")
+          .all() as Array<{ name: string }>;
+        if (!logCols.some((col) => col.name === "prompt_rewrite_status")) {
+          this.db.exec(
+            "ALTER TABLE request_logs ADD COLUMN prompt_rewrite_status TEXT NOT NULL DEFAULT '';",
+          );
+        }
+        if (!logCols.some((col) => col.name === "prompt_rewrite_note")) {
+          this.db.exec(
+            "ALTER TABLE request_logs ADD COLUMN prompt_rewrite_note TEXT NOT NULL DEFAULT '';",
+          );
+        }
+        this.db.exec(`
+          INSERT OR IGNORE INTO schema_migrations(version, applied_at)
+          VALUES (9, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'));
+        `);
+      });
+    }
+
+    if (currentVersion < 10) {
+      this.withTransaction(() => {
+        const logCols = this.db
+          .prepare("PRAGMA table_info(request_logs)")
+          .all() as Array<{ name: string }>;
+        if (!logCols.some((col) => col.name === "tool_select_status")) {
+          this.db.exec(
+            "ALTER TABLE request_logs ADD COLUMN tool_select_status TEXT NOT NULL DEFAULT '';",
+          );
+        }
+        if (!logCols.some((col) => col.name === "tool_select_note")) {
+          this.db.exec(
+            "ALTER TABLE request_logs ADD COLUMN tool_select_note TEXT NOT NULL DEFAULT '';",
+          );
+        }
+        this.db.exec(`
+          INSERT OR IGNORE INTO schema_migrations(version, applied_at)
+          VALUES (10, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'));
         `);
       });
     }
@@ -2129,6 +2179,8 @@ export class MemoryRepository {
           out.summaryModel = typeof parsed === "string" && parsed.trim() ? parsed.trim() : null;
         } else if (row.key === "dynamicTools" && typeof parsed === "boolean") {
           out.dynamicTools = parsed;
+        } else if (row.key === "llmDynamicTools" && typeof parsed === "boolean") {
+          out.llmDynamicTools = parsed;
         } else if (row.key === "maxTools" && typeof parsed === "number" && Number.isFinite(parsed)) {
           out.maxTools = parsed;
         } else if (row.key === "recentMessages" && typeof parsed === "number" && Number.isFinite(parsed)) {
@@ -2137,6 +2189,8 @@ export class MemoryRepository {
           out.contextTokenBudget = parsed;
         } else if (row.key === "autoExtractMemories" && typeof parsed === "boolean") {
           out.autoExtractMemories = parsed;
+        } else if (row.key === "rewriteUserPrompt" && typeof parsed === "boolean") {
+          out.rewriteUserPrompt = parsed;
         } else if (row.key === "embeddingModel") {
           out.embeddingModel = typeof parsed === "string" && parsed.trim() ? parsed.trim() : null;
         }
@@ -2159,6 +2213,9 @@ export class MemoryRepository {
     if (patch.dynamicTools !== undefined) {
       entries.push(["dynamicTools", Boolean(patch.dynamicTools)]);
     }
+    if (patch.llmDynamicTools !== undefined) {
+      entries.push(["llmDynamicTools", Boolean(patch.llmDynamicTools)]);
+    }
     if (patch.maxTools !== undefined) {
       entries.push(["maxTools", Math.max(4, Math.min(128, Math.round(patch.maxTools)))]);
     }
@@ -2170,6 +2227,9 @@ export class MemoryRepository {
     }
     if (patch.autoExtractMemories !== undefined) {
       entries.push(["autoExtractMemories", Boolean(patch.autoExtractMemories)]);
+    }
+    if (patch.rewriteUserPrompt !== undefined) {
+      entries.push(["rewriteUserPrompt", Boolean(patch.rewriteUserPrompt)]);
     }
     if (patch.embeddingModel !== undefined) {
       const cleanEmb = typeof patch.embeddingModel === "string" && patch.embeddingModel.trim()
@@ -2206,11 +2266,19 @@ export class MemoryRepository {
     endpoint?: string;
     mode?: string;
     model?: string;
+    promptRewriteStatus?: string;
+    promptRewriteNote?: string;
+    toolSelectStatus?: string;
+    toolSelectNote?: string;
   }): SessionStateRecord {
     const saved = Math.max(0, input.originalTokens - input.sentTokens);
     const toolsSaved = Math.max(0, Math.round(input.toolsSavedTokens ?? 0));
     const toolsOriginal = Math.max(0, Math.round(input.toolsOriginal ?? 0));
     const toolsSent = Math.max(0, Math.round(input.toolsSent ?? 0));
+    const rewriteStatus = (input.promptRewriteStatus ?? "").slice(0, 32);
+    const rewriteNote = truncateChars(input.promptRewriteNote ?? "", 320);
+    const toolSelectStatus = (input.toolSelectStatus ?? "").slice(0, 32);
+    const toolSelectNote = truncateChars(input.toolSelectNote ?? "", 320);
     const now = new Date().toISOString();
     this.db
       .prepare(`
@@ -2242,9 +2310,11 @@ export class MemoryRepository {
         INSERT INTO request_logs(
           namespace, session_id, endpoint, mode, model,
           original_tokens, sent_tokens, saved_tokens,
-          tools_original, tools_sent, tools_saved_tokens, created_at
+          tools_original, tools_sent, tools_saved_tokens,
+          prompt_rewrite_status, prompt_rewrite_note,
+          tool_select_status, tool_select_note, created_at
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `)
       .run(
         input.namespace,
@@ -2258,6 +2328,10 @@ export class MemoryRepository {
         toolsOriginal,
         toolsSent,
         toolsSaved,
+        rewriteStatus,
+        rewriteNote,
+        toolSelectStatus,
+        toolSelectNote,
         now,
       );
 
@@ -2301,6 +2375,10 @@ export class MemoryRepository {
       toolsOriginal: Number(row.tools_original),
       toolsSent: Number(row.tools_sent),
       toolsSavedTokens: Number(row.tools_saved_tokens),
+      promptRewriteStatus: row.prompt_rewrite_status ?? "",
+      promptRewriteNote: row.prompt_rewrite_note ?? "",
+      toolSelectStatus: row.tool_select_status ?? "",
+      toolSelectNote: row.tool_select_note ?? "",
       createdAt: row.created_at,
     }));
   }

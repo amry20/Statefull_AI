@@ -456,7 +456,13 @@ export function renderDashboardHtml(): string {
             </label>
             <input id="cfgMaxTools" type="number" min="4" max="128" value="32" />
           </div>
-          <span class="hint">Default: 32. Core + active + explicit tools are always preserved.</span>
+          <div class="field-row" style="margin-top:4px;">
+            <label class="toggle" style="color: var(--text); font-size: 13px;">
+              <input type="checkbox" id="cfgLlmDynamicTools" checked />
+              Smart AI Tool Picker (uses Summary Model on user turns)
+            </label>
+          </div>
+          <span class="hint">Default: 32. AI picker auto-unlocks relevant MCP groups; skips tool-loop turns and falls back cleanly on error.</span>
         </div>
         <div class="field">
           <label for="cfgRecentMessages">Recent Messages & Context Budget</label>
@@ -472,14 +478,20 @@ export function renderDashboardHtml(): string {
           <span class="hint">Uses upstream /v1/embeddings when set; falls back cleanly to FTS5 if unavailable.</span>
         </div>
         <div class="field">
-          <label for="cfgAutoExtractMemories">Auto-Extract Memories</label>
+          <label for="cfgAutoExtractMemories">Helper AI Options</label>
           <div class="field-row">
             <label class="toggle" style="color: var(--text); font-size: 13px;">
               <input type="checkbox" id="cfgAutoExtractMemories" checked />
-              Extract facts/decisions during LLM Summary
+              Auto-Extract Memories &amp; Checkpoints
             </label>
           </div>
-          <span class="hint">Requires Summary Model. Stores durable facts automatically per namespace.</span>
+          <div class="field-row" style="margin-top:4px;">
+            <label class="toggle" style="color: var(--text); font-size: 13px;">
+              <input type="checkbox" id="cfgRewriteUserPrompt" />
+              Auto-Fix Prompt Typos (real-time)
+            </label>
+          </div>
+          <span class="hint">Requires Summary Model. Prompt fixer falls back to original text on error/timeout.</span>
         </div>
       </div>
       <div class="field-row">
@@ -646,7 +658,7 @@ export function renderDashboardHtml(): string {
       document.getElementById("kpiConfig").textContent =
         cfg.dynamicTools ? "DynTools ON (max " + cfg.maxTools + ")" : "DynTools OFF";
       document.getElementById("kpiConfigDetail").textContent =
-        "recent=" + cfg.recentMessages + " | ctx=" + cfg.contextTokenBudget + "t | summary=" + (cfg.summaryModel || "heuristic") + (cfg.embeddingModel ? " | emb=" + cfg.embeddingModel : "");
+        "recent=" + cfg.recentMessages + " | ctx=" + cfg.contextTokenBudget + "t | summary=" + (cfg.summaryModel || "heuristic") + (cfg.llmDynamicTools ? " | smartTools=ON" : "") + (cfg.rewriteUserPrompt ? " | typoFix=ON" : "") + (cfg.embeddingModel ? " | emb=" + cfg.embeddingModel : "");
 
       if (!state.configHydrated) {
         hydrateSettingsForm(cfg);
@@ -888,21 +900,41 @@ export function renderDashboardHtml(): string {
         return;
       }
       let html = "<table><thead><tr>" +
-        "<th>Time</th><th>Mode</th><th>Endpoint</th><th>Model</th><th>Namespace / Session</th><th>Tokens</th><th>Tools</th>" +
+        "<th>Time</th><th>Mode</th><th>Endpoint</th><th>Model</th><th>Namespace / Session</th><th>Tokens</th><th>Tools</th><th>TypoFix</th>" +
         "</tr></thead><tbody>";
       for (const l of logs) {
         const modeClass = String(l.mode || "").includes("compacted") ? "green" : "";
-        const toolsCol = l.toolsOriginal > 0
-          ? l.toolsSent + "/" + l.toolsOriginal + " (-" + fmtNum(l.toolsSavedTokens) + "t)"
+        let toolsCol = l.toolsOriginal > 0
+          ? esc(l.toolsSent + "/" + l.toolsOriginal + " (-" + fmtNum(l.toolsSavedTokens) + "t)")
           : "-";
+        const tsStatus = String(l.toolSelectStatus || "");
+        const tsNote = String(l.toolSelectNote || "");
+        if (tsStatus === "ai") {
+          toolsCol += '<div class="submeta"><span class="pill green" title="' + esc(tsNote) + '">ai: ' + esc(tsNote || "none") + "</span></div>";
+        } else if (tsStatus === "fallback") {
+          toolsCol += '<div class="submeta"><span class="pill amber" title="' + esc(tsNote) + '">ai-fallback</span></div>';
+        }
+        const rwStatus = String(l.promptRewriteStatus || "");
+        const rwNote = String(l.promptRewriteNote || "");
+        let rwCol = "-";
+        if (rwStatus === "rewritten") {
+          rwCol = '<span class="pill green" title="' + esc(rwNote) + '">fixed</span>' +
+            (rwNote ? '<div class="submeta">' + esc(rwNote) + "</div>" : "");
+        } else if (rwStatus === "fallback") {
+          rwCol = '<span class="pill amber" title="' + esc(rwNote) + '">fallback</span>' +
+            (rwNote ? '<div class="submeta">' + esc(rwNote) + "</div>" : "");
+        } else if (rwStatus === "unchanged") {
+          rwCol = '<span class="pill">ok</span>';
+        }
         html += "<tr>" +
-          '<td class="mono">' + esc(fmtTime(l.createdAt)) + "</td>" +
-          '<td><span class="pill ' + modeClass + '">' + esc(l.mode) + "</span></td>" +
-          '<td class="mono">' + esc(l.endpoint) + "</td>" +
-          '<td class="mono">' + esc(l.model || "-") + "</td>" +
+          '<td class="mono nowrap">' + esc(fmtTime(l.createdAt)) + "</td>" +
+          '<td class="nowrap"><span class="pill ' + modeClass + '">' + esc(l.mode) + "</span></td>" +
+          '<td class="mono nowrap">' + esc(l.endpoint) + "</td>" +
+          '<td class="mono nowrap">' + esc(l.model || "-") + "</td>" +
           '<td class="mono">' + esc(l.namespace) + " / " + esc(l.sessionId) + "</td>" +
-          "<td>" + fmtNum(l.sentTokens) + " / " + fmtNum(l.originalTokens) + ' <span class="pill green">-' + fmtNum(l.savedTokens) + "t</span></td>" +
-          '<td class="mono">' + esc(toolsCol) + "</td>" +
+          '<td class="nowrap">' + fmtNum(l.sentTokens) + " / " + fmtNum(l.originalTokens) + ' <span class="pill green">-' + fmtNum(l.savedTokens) + "t</span></td>" +
+          '<td class="mono nowrap">' + toolsCol + "</td>" +
+          "<td>" + rwCol + "</td>" +
           "</tr>";
       }
       html += "</tbody></table>";
@@ -914,7 +946,9 @@ export function renderDashboardHtml(): string {
       document.getElementById("cfgSummaryModelCustom").value = modelVal;
       syncSelectToModel(modelVal);
       document.getElementById("cfgDynamicTools").checked = cfg.dynamicTools !== false;
+      document.getElementById("cfgLlmDynamicTools").checked = cfg.llmDynamicTools !== false;
       document.getElementById("cfgAutoExtractMemories").checked = cfg.autoExtractMemories !== false;
+      document.getElementById("cfgRewriteUserPrompt").checked = cfg.rewriteUserPrompt === true;
       document.getElementById("cfgEmbeddingModel").value = cfg.embeddingModel || "";
       if (cfg.maxTools) document.getElementById("cfgMaxTools").value = String(cfg.maxTools);
       if (cfg.recentMessages) document.getElementById("cfgRecentMessages").value = String(cfg.recentMessages);
@@ -962,8 +996,10 @@ export function renderDashboardHtml(): string {
       const payload = {
         summaryModel: summaryRaw || null,
         autoExtractMemories: document.getElementById("cfgAutoExtractMemories").checked,
+        rewriteUserPrompt: document.getElementById("cfgRewriteUserPrompt").checked,
         embeddingModel: embRaw || null,
         dynamicTools: document.getElementById("cfgDynamicTools").checked,
+        llmDynamicTools: document.getElementById("cfgLlmDynamicTools").checked,
         maxTools: Number.parseInt(document.getElementById("cfgMaxTools").value, 10) || 32,
         recentMessages: Number.parseInt(document.getElementById("cfgRecentMessages").value, 10) || 6,
         contextTokenBudget: Number.parseInt(document.getElementById("cfgContextBudget").value, 10) || 1800,

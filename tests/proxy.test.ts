@@ -509,9 +509,14 @@ test("VS Code Copilot tool-call loop preserves active <userRequest> and ignores 
     });
     assert.equal(res.status, 200);
     assert.equal(res.headers.get("x-stateful-mode"), "compacted");
+    assert.equal(res.headers.get("x-stateful-bootstrap-pinned"), "2");
 
     const forwarded = capturedBodies[0];
     assert.equal(forwarded.messages[0].role, "system");
+    assert.doesNotMatch(
+      forwarded.messages[0].content,
+      /You are an expert AI programming assistant/,
+    );
     assert.match(forwarded.messages[0].content, /\[Active User Request\]/);
     assert.match(
       forwarded.messages[0].content,
@@ -529,13 +534,17 @@ test("VS Code Copilot tool-call loop preserves active <userRequest> and ignores 
       /Goal: You are an expert AI programming assistant/,
     );
 
-    // Non-system messages must begin with pinned active user request before assistant(tool_calls)
+    // Bootstrap prompts stay in role: "user", followed by pinned active user request before assistant(tool_calls)
     assert.equal(forwarded.messages[1].role, "user");
+    assert.match(forwarded.messages[1].content[0].text, /You are an expert AI programming assistant/);
+    assert.equal(forwarded.messages[2].role, "user");
+    assert.match(forwarded.messages[2].content[0].text, /<workspace_info>/);
+    assert.equal(forwarded.messages[3].role, "user");
     assert.match(
-      forwarded.messages[1].content,
+      forwarded.messages[3].content,
       /Check calibration_offset_mv bug in sensor parser/,
     );
-    assert.equal(forwarded.messages[2].role, "assistant");
+    assert.equal(forwarded.messages[4].role, "assistant");
   } finally {
     await proxy.close();
     await closeServer(mock9Router);
@@ -1678,6 +1687,794 @@ test("auto-extracts memories from LLM summary, supports semantic embeddings & lo
     assert.match(uiHtml, /Request Logs/);
     assert.match(uiHtml, /cfgEmbeddingModel/);
     assert.match(uiHtml, /cfgAutoExtractMemories/);
+    assert.match(uiHtml, /cfgRewriteUserPrompt/);
+  } finally {
+    await proxy.close();
+    await closeServer(mockUpstream);
+    repo.close();
+  }
+});
+
+test("Optional real-time prompt typo fixer respects toggle, preserves context/session, skips tool turns, and fails open", async () => {
+  let helperMode: "ok" | "error" | "timeout" = "ok";
+  let helperCalls = 0;
+  const mainBodies: any[] = [];
+
+  const mockUpstream = http.createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const c of req) chunks.push(c as Buffer);
+    const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+
+    if (body?.model === "helper-mini") {
+      helperCalls += 1;
+      if (helperMode === "error") {
+        res.writeHead(500, { "content-type": "text/plain" });
+        res.end("helper overloaded");
+        return;
+      }
+      if (helperMode === "timeout") {
+        await new Promise((r) => setTimeout(r, 120));
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ choices: [{ message: { content: "too late" } }] }));
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                role: "assistant",
+                content: "Tolong cek `AgentEngine.kt` kenapa error",
+              },
+            },
+          ],
+        }),
+      );
+      return;
+    }
+
+    mainBodies.push(body);
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(
+      JSON.stringify({
+        id: "main-rw",
+        choices: [{ message: { role: "assistant", content: "OK" } }],
+      }),
+    );
+  });
+
+  const upstreamPort = await startServer(mockUpstream);
+  const repo = new MemoryRepository(":memory:");
+  const proxy = createStatefulProxyServer(repo, {
+    upstream: `http://127.0.0.1:${upstreamPort}/v1`,
+    summaryModel: "helper-mini",
+    rewriteUserPrompt: false,
+    promptRewriteTimeoutMs: 50,
+  });
+  const proxyPort = await startServer(proxy.server);
+
+  try {
+    const wrappedTypo =
+      "<context>Date: 2026-11-29</context>\n<userRequest>\ntolng cek `AgentEngine.kt` kenpa erorr\n</userRequest>";
+
+    // 1. Disabled by default -> helper model not called
+    const r1 = await fetch(`http://127.0.0.1:${proxyPort}/ns/rw-ns/s/sess-rw/v1/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        model: "gpt-4.1",
+        messages: [{ role: "user", content: wrappedTypo }],
+      }),
+    });
+    assert.equal(r1.status, 200);
+    assert.equal(helperCalls, 0);
+    assert.match(mainBodies[0].messages[0].content, /kenpa erorr/);
+
+    // 2. Enable live via /stateful/config -> rewrites <userRequest> only, keeps <context> and original turns
+    const cfgRes = await fetch(`http://127.0.0.1:${proxyPort}/stateful/config`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ rewriteUserPrompt: true }),
+    });
+    assert.equal(cfgRes.status, 200);
+    const cfgJson = (await cfgRes.json()) as any;
+    assert.equal(cfgJson.config.rewriteUserPrompt, true);
+
+    const r2 = await fetch(`http://127.0.0.1:${proxyPort}/ns/rw-ns/s/sess-rw2/v1/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        model: "gpt-4.1",
+        messages: [{ role: "user", content: wrappedTypo }],
+      }),
+    });
+    assert.equal(r2.status, 200);
+    assert.equal(r2.headers.get("x-stateful-prompt-rewritten"), "1");
+    assert.equal(helperCalls, 1);
+    const sent2 = mainBodies[1].messages[0].content as string;
+    assert.match(sent2, /<context>Date: 2026-11-29<\/context>/);
+    assert.match(sent2, /<userRequest>\nTolong cek `AgentEngine\.kt` kenapa error\n<\/userRequest>/);
+    // DB keeps original client text so session turns remain consistent
+    const storedTurns = repo.getTurns("rw-ns", "sess-rw2");
+    assert.match(storedTurns[0].contentText, /kenpa erorr/);
+
+    // 3. Tool-result turn -> skips helper rewrite
+    const r3 = await fetch(`http://127.0.0.1:${proxyPort}/ns/rw-ns/s/sess-rw2/v1/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        model: "gpt-4.1",
+        messages: [
+          { role: "user", content: wrappedTypo },
+          { role: "assistant", content: null, tool_calls: [{ id: "tc1", type: "function", function: { name: "read_file", arguments: "{}" } }] },
+          { role: "tool", tool_call_id: "tc1", content: "file content" },
+        ],
+      }),
+    });
+    assert.equal(r3.status, 200);
+    assert.equal(helperCalls, 1);
+
+    // 4. Helper error -> fails open cleanly with original prompt
+    helperMode = "error";
+    const r4 = await fetch(`http://127.0.0.1:${proxyPort}/ns/rw-ns/s/sess-rw3/v1/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        model: "gpt-4.1",
+        messages: [{ role: "user", content: "tolng cek `AgentEngine.kt` kenpa erorr" }],
+      }),
+    });
+    assert.equal(r4.status, 200);
+    assert.equal(r4.headers.get("x-stateful-prompt-rewritten"), "fallback");
+    assert.equal(mainBodies[3].messages[0].content, "tolng cek `AgentEngine.kt` kenpa erorr");
+
+    // 5. Helper timeout -> fails open cleanly with original prompt
+    helperMode = "timeout";
+    const r5 = await fetch(`http://127.0.0.1:${proxyPort}/ns/rw-ns/s/sess-rw4/v1/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        model: "gpt-4.1",
+        messages: [{ role: "user", content: "tolng cek `AgentEngine.kt` kenpa erorr" }],
+      }),
+    });
+    assert.equal(r5.status, 200);
+    assert.equal(r5.headers.get("x-stateful-prompt-rewritten"), "fallback");
+    assert.equal(mainBodies[4].messages[0].content, "tolng cek `AgentEngine.kt` kenpa erorr");
+
+    // 6. Traceable in Request Logs (/stateful/overview) & UI HTML
+    const ovRes = await fetch(`http://127.0.0.1:${proxyPort}/stateful/overview?namespace=rw-ns`);
+    const ovJson = (await ovRes.json()) as any;
+    const logs = ovJson.recentLogs as any[];
+    const fixedLog = logs.find((l) => l.sessionId === "sess-rw2" && l.promptRewriteStatus === "rewritten");
+    assert.ok(fixedLog);
+    assert.match(fixedLog.promptRewriteNote, /kenpa erorr -> Tolong cek/);
+    const errLog = logs.find((l) => l.sessionId === "sess-rw3");
+    assert.equal(errLog?.promptRewriteStatus, "fallback");
+    assert.match(errLog?.promptRewriteNote || "", /HTTP 500/);
+    const timeoutLog = logs.find((l) => l.sessionId === "sess-rw4");
+    assert.equal(timeoutLog?.promptRewriteStatus, "fallback");
+    assert.match(timeoutLog?.promptRewriteNote || "", /timeout/);
+
+    const uiHtml = await (await fetch(`http://127.0.0.1:${proxyPort}/ui`)).text();
+    assert.match(uiHtml, /TypoFix/);
+  } finally {
+    await proxy.close();
+    await closeServer(mockUpstream);
+    repo.close();
+  }
+});
+
+test("preserves bootstrap AGENT.md/modeInstructions across compaction and keeps same session ID when model changes", async () => {
+  const capturedBodies: any[] = [];
+  const mockUpstream = http.createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const c of req) chunks.push(c as Buffer);
+    capturedBodies.push(JSON.parse(Buffer.concat(chunks).toString("utf8")));
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(
+      JSON.stringify({
+        id: "resp-boot",
+        choices: [{ message: { role: "assistant", content: "OK" } }],
+      }),
+    );
+  });
+
+  const upstreamPort = await startServer(mockUpstream);
+  const repo = new MemoryRepository(":memory:");
+  const proxy = createStatefulProxyServer(repo, {
+    upstream: `http://127.0.0.1:${upstreamPort}/v1`,
+    recentMessages: 4,
+    recentTokenBudget: 200,
+    passThroughTokenBudget: 180,
+    contextTokenBudget: 800,
+  });
+  const proxyPort = await startServer(proxy.server);
+
+  try {
+    const bigTool = "android logcat output ".repeat(25);
+    const makeBootstrapMsgs = (
+      modelLabel: string,
+      editTag: string,
+      logId: string | null,
+    ) => [
+      {
+        role: "user",
+        content:
+          `You are an expert AI programming assistant, working with a user in the VS Code editor.\n` +
+          `When asked about the model you are using, you must state that you are using ${modelLabel}.\n` +
+          `<instructions>\nFollow coding guidelines strictly.\n</instructions>\n` +
+          `<${editTag}>\nUse edits carefully.\n</${editTag}>\n` +
+          `<modeInstructions>\nAGENTS.md rule: never claim APK installed without adb dumpsys check.\n</modeInstructions>` +
+          (logId
+            ? `\n- VSCODE_TARGET_SESSION_LOG: c:\\Users\\dev\\chat\\${logId}`
+            : ""),
+      },
+      {
+        role: "user",
+        content:
+          "<environment_info>\nOS: Windows\n</environment_info>\n<workspace_info>\n- d:\\Work\\AndroidAgent\n</workspace_info>",
+      },
+      { role: "user", content: "<userRequest>\nbang cek highlight bug\n</userRequest>" },
+      {
+        role: "assistant",
+        content: null,
+        tool_calls: [{ id: "tc_1", type: "function", function: { name: "ctx_execute", arguments: "{}" } }],
+      },
+      { role: "tool", tool_call_id: "tc_1", content: bigTool },
+      {
+        role: "assistant",
+        content: null,
+        tool_calls: [{ id: "tc_2", type: "function", function: { name: "ctx_execute", arguments: "{}" } }],
+      },
+      { role: "tool", tool_call_id: "tc_2", content: bigTool },
+      { role: "user", content: "<userRequest>\ninstall ulang ke hp\n</userRequest>" },
+    ];
+
+    // 1. GPT model with VSCODE_TARGET_SESSION_LOG -> compacted, bootstrap preserved in system
+    const rGpt = await fetch(`http://127.0.0.1:${proxyPort}/ns/vscode/v1/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        model: "cmc/gpt-6-luna",
+        messages: makeBootstrapMsgs("Gpt 6 Luna (cmc)", "applyPatchInstructions", "session-uuid-1111"),
+      }),
+    });
+    assert.equal(rGpt.status, 200);
+    assert.equal(rGpt.headers.get("x-stateful-mode"), "compacted");
+    assert.equal(rGpt.headers.get("x-stateful-bootstrap-pinned"), "2");
+    const sidGpt = rGpt.headers.get("x-stateful-session");
+    assert.ok(sidGpt);
+    const sys1 = capturedBodies[0].messages[0].content as string;
+    const boot1 = capturedBodies[0].messages[1];
+    const boot2 = capturedBodies[0].messages[2];
+    assert.doesNotMatch(sys1, /You are an expert AI programming assistant/);
+    assert.match(sys1, /\[Stateful Context/);
+    assert.equal(boot1.role, "user");
+    assert.match(boot1.content, /<instructions>/);
+    assert.match(boot1.content, /AGENTS\.md rule: never claim APK installed without adb dumpsys check/);
+    assert.equal(boot2.role, "user");
+    assert.match(boot2.content, /<workspace_info>/);
+
+    // 2. Switch model to Gemini in SAME chat tab -> SAME session ID!
+    const rGem = await fetch(`http://127.0.0.1:${proxyPort}/ns/vscode/v1/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        model: "ag/gemini-4-hydrogen-low",
+        messages: makeBootstrapMsgs("Gemini 4 Hydrogen Low (ag)", "editFileInstructions", "session-uuid-1111"),
+      }),
+    });
+    assert.equal(rGem.status, 200);
+    assert.equal(rGem.headers.get("x-stateful-session"), sidGpt);
+
+    // 3. Different chat tab in SAME workspace/namespace -> DIFFERENT session ID!
+    const rOtherChat = await fetch(`http://127.0.0.1:${proxyPort}/ns/vscode/v1/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        model: "ag/gemini-4-hydrogen-low",
+        messages: makeBootstrapMsgs("Gemini 4 Hydrogen Low (ag)", "editFileInstructions", "session-uuid-2222"),
+      }),
+    });
+    assert.equal(rOtherChat.status, 200);
+    assert.notEqual(rOtherChat.headers.get("x-stateful-session"), sidGpt);
+
+    // 4. Generic client without VSCODE_TARGET_SESSION_LOG switching model -> SAME session ID via workspace+firstUser
+    const rGen1 = await fetch(`http://127.0.0.1:${proxyPort}/ns/vscode/v1/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        model: "model-a",
+        messages: makeBootstrapMsgs("Model A", "applyPatchInstructions", null),
+      }),
+    });
+    const rGen2 = await fetch(`http://127.0.0.1:${proxyPort}/ns/vscode/v1/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        model: "model-b",
+        messages: makeBootstrapMsgs("Model B", "editFileInstructions", null),
+      }),
+    });
+    assert.equal(rGen1.status, 200);
+    assert.equal(rGen2.status, 200);
+    assert.equal(rGen1.headers.get("x-stateful-session"), rGen2.headers.get("x-stateful-session"));
+  } finally {
+    await proxy.close();
+    await closeServer(mockUpstream);
+    repo.close();
+  }
+});
+
+test("full-saving dynamic tools prunes idle MCPs on generic chat and auto-unlocks by intent or alwaysKeep", async () => {
+  const capturedBodies: any[] = [];
+  const mockUpstream = http.createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const c of req) chunks.push(c as Buffer);
+    capturedBodies.push(JSON.parse(Buffer.concat(chunks).toString("utf8")));
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(
+      JSON.stringify({
+        id: "resp-ess",
+        choices: [{ message: { role: "assistant", content: "OK" } }],
+      }),
+    );
+  });
+
+  const makeTool = (name: string, description: string) => ({
+    type: "function",
+    function: {
+      name,
+      description,
+      parameters: { type: "object", properties: { q: { type: "string" } } },
+    },
+  });
+
+  const tools = [
+    makeTool("read_file", "Read workspace file"),
+    makeTool("replace_string_in_file", "Edit existing file"),
+    makeTool("mcp_sqz_sqz_read_file", "Compressed file reader"),
+    makeTool("mcp_sqz_sqz_grep", "Compressed grep search"),
+    makeTool("mcp_sqz_sqz_list_dir", "Compressed directory listing"),
+    makeTool("mcp_context-mode_ctx_execute", "Sandboxed shell execution"),
+    makeTool("mcp_context-mode_ctx_search", "Search indexed command output"),
+    makeTool("mcp_freecad_create_object", "Create 3D CAD geometry object"),
+    makeTool("mcp_freecad_run_fem_analysis", "Run structural FEM mesh solver"),
+  ];
+
+  const upstreamPort = await startServer(mockUpstream);
+  const repo = new MemoryRepository(":memory:");
+  const proxy = createStatefulProxyServer(repo, {
+    upstream: `http://127.0.0.1:${upstreamPort}/v1`,
+    dynamicTools: true,
+    maxTools: 8,
+    minToolsToFilter: 4,
+    minToolsTokenThreshold: 100,
+  });
+  const proxyPort = await startServer(proxy.server);
+
+  try {
+    // 1. Generic UI bug prompt -> prunes all MCPs (0 MCP token overhead), keeps built-in read/edit
+    const rGeneric = await fetch(`http://127.0.0.1:${proxyPort}/ns/vscode/v1/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        model: "ag/gemini-4-hydrogen-low",
+        tools,
+        messages: [
+          {
+            role: "user",
+            content:
+              "<userRequest>\naplikasi di workspace ini seleksi teks lalu tap di area lain pada layar chat, seleksi text tidak hilang\n</userRequest>",
+          },
+        ],
+      }),
+    });
+    assert.equal(rGeneric.status, 200);
+    const namesGeneric = (capturedBodies[0].tools as any[]).map((t) => t.function.name);
+    assert.deepEqual(namesGeneric, ["read_file", "replace_string_in_file"]);
+
+    // 2. Build/ADB intent prompt -> auto-unlocks context-mode without naming ctx_execute
+    const rBuild = await fetch(`http://127.0.0.1:${proxyPort}/ns/vscode/v1/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        model: "ag/gemini-4-hydrogen-low",
+        tools,
+        messages: [
+          {
+            role: "user",
+            content: "<userRequest>\njalankan gradle build lalu install adb ke hp\n</userRequest>",
+          },
+        ],
+      }),
+    });
+    assert.equal(rBuild.status, 200);
+    const namesBuild = (capturedBodies[1].tools as any[]).map((t) => t.function.name);
+    assert.ok(namesBuild.includes("mcp_context-mode_ctx_execute"));
+    assert.equal(namesBuild.some((n) => n.startsWith("mcp_freecad_")), false);
+
+    // 3. Folder/grep intent prompt -> auto-unlocks sqz tools
+    const rSqz = await fetch(`http://127.0.0.1:${proxyPort}/ns/vscode/v1/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        model: "ag/gemini-4-hydrogen-low",
+        tools,
+        messages: [
+          {
+            role: "user",
+            content: "<userRequest>\ncari berkas dan grep folder src\n</userRequest>",
+          },
+        ],
+      }),
+    });
+    assert.equal(rSqz.status, 200);
+    const namesSqz = (capturedBodies[2].tools as any[]).map((t) => t.function.name);
+    assert.ok(namesSqz.includes("mcp_sqz_sqz_read_file"));
+    assert.ok(namesSqz.includes("mcp_sqz_sqz_grep"));
+  } finally {
+    await proxy.close();
+    await closeServer(mockUpstream);
+    repo.close();
+  }
+});
+
+test("LLM dynamic tool picker unlocks groups on natural prompts, skips tool loops, fails open, and logs trace", async () => {
+  let helperFail = false;
+  let helperReply = '["sqz", "context-mode", "unknown_group"]';
+  let helperCalls = 0;
+  const helperPrompts: string[] = [];
+  const mainBodies: any[] = [];
+
+  const mockUpstream = http.createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const c of req) chunks.push(c as Buffer);
+    const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+
+    if (body?.model === "helper-mini") {
+      helperCalls += 1;
+      helperPrompts.push(String(body.messages?.[1]?.content ?? ""));
+      if (helperFail) {
+        res.writeHead(500, { "content-type": "text/plain" });
+        res.end("helper error");
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          choices: [{ message: { role: "assistant", content: helperReply } }],
+        }),
+      );
+      return;
+    }
+
+    mainBodies.push(body);
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(
+      JSON.stringify({
+        id: "resp-llm-tools",
+        choices: [{ message: { role: "assistant", content: "OK" } }],
+      }),
+    );
+  });
+
+  const makeTool = (name: string, description: string) => ({
+    type: "function",
+    function: {
+      name,
+      description,
+      parameters: { type: "object", properties: { q: { type: "string" } } },
+    },
+  });
+
+  const tools = [
+    makeTool("replace_string_in_file", "Edit existing file"),
+    makeTool("mcp_sqz_sqz_read_file", "Compressed file reader"),
+    makeTool("mcp_sqz_sqz_grep", "Compressed grep search"),
+    makeTool("mcp_sqz_sqz_list_dir", "Compressed directory listing"),
+    makeTool("mcp_context-mode_ctx_execute", "Sandboxed shell execution"),
+    makeTool("mcp_context-mode_ctx_search", "Search indexed output"),
+    makeTool("mcp_freecad_create_object", "Create 3D CAD mesh geometry"),
+    makeTool("mcp_freecad_run_fem_analysis", "Run structural FEM solver"),
+  ];
+
+  const upstreamPort = await startServer(mockUpstream);
+  const repo = new MemoryRepository(":memory:");
+  const proxy = createStatefulProxyServer(repo, {
+    upstream: `http://127.0.0.1:${upstreamPort}/v1`,
+    summaryModel: "helper-mini",
+    dynamicTools: true,
+    llmDynamicTools: true,
+    maxTools: 8,
+    minToolsToFilter: 4,
+    minToolsTokenThreshold: 100,
+  });
+  const proxyPort = await startServer(proxy.server);
+
+  try {
+    // 1. Natural Indonesian prompt without technical keywords -> AI unlocks sqz & context-mode
+    const r1 = await fetch(`http://127.0.0.1:${proxyPort}/ns/smart-ns/s/sess-smart/v1/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        model: "gpt-4.1",
+        tools,
+        messages: [
+          {
+            role: "user",
+            content:
+              "<userRequest>\naplikasi di workspace ini seleksi teks lalu tap di area lain pada layar chat, seleksi text tidak hilang\n</userRequest>",
+          },
+        ],
+      }),
+    });
+    assert.equal(r1.status, 200);
+    assert.equal(r1.headers.get("x-stateful-tools-ai"), "ai");
+    assert.equal(r1.headers.get("x-stateful-tools-ai-groups"), "sqz,context-mode");
+    assert.equal(helperCalls, 1);
+    assert.match(helperPrompts[0], /- sqz \(3\):/);
+    assert.match(helperPrompts[0], /- context-mode \(2\):/);
+    const names1 = (mainBodies[0].tools as any[]).map((t) => t.function.name);
+    assert.ok(names1.includes("mcp_sqz_sqz_read_file"));
+    assert.ok(names1.includes("mcp_sqz_sqz_grep"));
+    assert.ok(names1.includes("mcp_context-mode_ctx_execute"));
+    assert.equal(names1.some((n) => n.startsWith("mcp_freecad_")), false);
+
+    // 2. Subsequent tool loop turn -> helper NOT called again (0ms overhead), sticky keeps tools
+    const r2 = await fetch(`http://127.0.0.1:${proxyPort}/ns/smart-ns/s/sess-smart/v1/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        model: "gpt-4.1",
+        tools,
+        messages: [
+          { role: "user", content: "<userRequest>\nseleksi teks tidak hilang\n</userRequest>" },
+          { role: "assistant", content: null, tool_calls: [{ id: "tc1", type: "function", function: { name: "mcp_sqz_sqz_read_file", arguments: "{}" } }] },
+          { role: "tool", tool_call_id: "tc1", content: "file content" },
+        ],
+      }),
+    });
+    assert.equal(r2.status, 200);
+    assert.equal(helperCalls, 1);
+    const names2 = (mainBodies[1].tools as any[]).map((t) => t.function.name);
+    assert.ok(names2.includes("mcp_sqz_sqz_read_file"));
+    assert.ok(names2.includes("mcp_context-mode_ctx_execute"));
+
+    // 2b. Another tool loop turn (seq=3): uncalled speculative tools (ctx_execute) expire after 2 turns,
+    // while actually called tool (mcp_sqz_sqz_read_file) stays sticky!
+    const r2b = await fetch(`http://127.0.0.1:${proxyPort}/ns/smart-ns/s/sess-smart/v1/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        model: "gpt-4.1",
+        tools,
+        messages: [
+          { role: "user", content: "<userRequest>\nseleksi teks tidak hilang\n</userRequest>" },
+          { role: "assistant", content: null, tool_calls: [{ id: "tc1", type: "function", function: { name: "mcp_sqz_sqz_read_file", arguments: "{}" } }] },
+          { role: "tool", tool_call_id: "tc1", content: "file content" },
+          { role: "assistant", content: null, tool_calls: [{ id: "tc2", type: "function", function: { name: "mcp_sqz_sqz_read_file", arguments: "{}" } }] },
+          { role: "tool", tool_call_id: "tc2", content: "more content" },
+        ],
+      }),
+    });
+    assert.equal(r2b.status, 200);
+    assert.equal(helperCalls, 1);
+    const names2b = (mainBodies[2].tools as any[]).map((t) => t.function.name);
+    assert.ok(names2b.includes("mcp_sqz_sqz_read_file"));
+    assert.equal(names2b.includes("mcp_context-mode_ctx_execute"), false);
+
+    // 2c. User switches to pure Q&A -> helper sees active sticky groups and returns [],
+    // immediately shrinking remaining old MCP tools down to built-in core tools only!
+    helperReply = "[]";
+    const r2c = await fetch(`http://127.0.0.1:${proxyPort}/ns/smart-ns/s/sess-smart/v1/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        model: "gpt-4.1",
+        tools,
+        messages: [
+          { role: "user", content: "<userRequest>\nseleksi teks tidak hilang\n</userRequest>" },
+          { role: "assistant", content: null, tool_calls: [{ id: "tc1", type: "function", function: { name: "mcp_sqz_sqz_read_file", arguments: "{}" } }] },
+          { role: "tool", tool_call_id: "tc1", content: "file content" },
+          { role: "assistant", content: "Sudah diperbaiki." },
+          { role: "user", content: "<userRequest>\njelaskan bedanya remember dan rememberSaveable\n</userRequest>" },
+        ],
+      }),
+    });
+    assert.equal(r2c.status, 200);
+    assert.equal(helperCalls, 2);
+    assert.match(helperPrompts[1], /Already available built-in IDE tools.*: replace_string_in_file/);
+    assert.match(helperPrompts[1], /Recent turn context:/);
+    assert.match(helperPrompts[1], /Currently active sticky MCP groups: sqz/);
+    assert.equal(r2c.headers.get("x-stateful-tools-ai"), "ai");
+    assert.equal(r2c.headers.get("x-stateful-tools-ai-groups"), "");
+    const names2c = (mainBodies[3].tools as any[]).map((t) => t.function.name);
+    assert.deepEqual(names2c, ["replace_string_in_file"]);
+
+    // 3. Helper failure -> fails open cleanly and records fallback trace
+    helperFail = true;
+    const r3 = await fetch(`http://127.0.0.1:${proxyPort}/ns/smart-ns/s/sess-smart-err/v1/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        model: "gpt-4.1",
+        tools,
+        messages: [{ role: "user", content: "periksa freecad solver_mesh" }],
+      }),
+    });
+    assert.equal(r3.status, 200);
+    assert.equal(r3.headers.get("x-stateful-tools-ai"), "fallback");
+    const names3 = (mainBodies[4].tools as any[]).map((t) => t.function.name);
+    assert.ok(names3.includes("mcp_freecad_run_fem_analysis"));
+
+    // 4. Toggle llmDynamicTools off -> stops calling helper + traceable in overview & UI
+    const cfgRes = await fetch(`http://127.0.0.1:${proxyPort}/stateful/config`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ llmDynamicTools: false }),
+    });
+    const cfgJson = (await cfgRes.json()) as any;
+    assert.equal(cfgJson.config.llmDynamicTools, false);
+
+    const callsBefore = helperCalls;
+    const r4 = await fetch(`http://127.0.0.1:${proxyPort}/ns/smart-ns/s/sess-smart-off/v1/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        model: "gpt-4.1",
+        tools,
+        messages: [{ role: "user", content: "halo test toggle" }],
+      }),
+    });
+    assert.equal(r4.status, 200);
+    assert.equal(helperCalls, callsBefore);
+
+    const ov = (await (await fetch(`http://127.0.0.1:${proxyPort}/stateful/overview?namespace=smart-ns`)).json()) as any;
+    const aiNotes = (ov.recentLogs as any[])
+      .filter((l) => l.sessionId === "sess-smart" && l.toolSelectStatus === "ai")
+      .map((l) => l.toolSelectNote);
+    assert.ok(aiNotes.includes("sqz, context-mode"));
+    assert.ok(aiNotes.includes("none"));
+    const fbLog = (ov.recentLogs as any[]).find((l) => l.sessionId === "sess-smart-err");
+    assert.equal(fbLog?.toolSelectStatus, "fallback");
+
+    const uiHtml = await (await fetch(`http://127.0.0.1:${proxyPort}/ui`)).text();
+    assert.match(uiHtml, /cfgLlmDynamicTools/);
+  } finally {
+    await proxy.close();
+    await closeServer(mockUpstream);
+    repo.close();
+  }
+});
+
+test("passthrough injects relevant memories and Grounding Guard warns on empty or failing tool outputs", async () => {
+  const capturedBodies: any[] = [];
+  const mockUpstream = http.createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const c of req) chunks.push(c as Buffer);
+    capturedBodies.push(JSON.parse(Buffer.concat(chunks).toString("utf8")));
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(
+      JSON.stringify({
+        id: "resp-grounding",
+        choices: [{ message: { role: "assistant", content: "OK" } }],
+      }),
+    );
+  });
+
+  const upstreamPort = await startServer(mockUpstream);
+  const repo = new MemoryRepository(":memory:");
+  repo.remember({
+    namespace: "android-ns",
+    key: "gradle-build",
+    type: "fact",
+    content: "Use gradle-9.3.1 with JAVA_HOME=jdk-17 to build APK in this workspace.",
+    tags: ["gradle", "build"],
+  });
+
+  const proxy = createStatefulProxyServer(repo, {
+    upstream: `http://127.0.0.1:${upstreamPort}/v1`,
+    recentMessages: 8,
+    passThroughTokenBudget: 4800,
+    contextTokenBudget: 1800,
+    dynamicTools: true,
+    minToolsToFilter: 4,
+    minToolsTokenThreshold: 100,
+  });
+  const proxyPort = await startServer(proxy.server);
+
+  try {
+    // 1. New short chat receives relevant memory even in passthrough-short mode
+    const r1 = await fetch(`http://127.0.0.1:${proxyPort}/ns/android-ns/s/sess-g1/v1/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        model: "gpt-4.1",
+        messages: [{ role: "user", content: "jalankan gradle build APK android" }],
+      }),
+    });
+    assert.equal(r1.status, 200);
+    assert.equal(r1.headers.get("x-stateful-mode"), "passthrough-short");
+    assert.match(capturedBodies[0].messages[0].content, /Use gradle-9\.3\.1 with JAVA_HOME=jdk-17/);
+
+    // 2. Trailing (no output) tool output triggers [Grounding Guard]
+    const r2 = await fetch(`http://127.0.0.1:${proxyPort}/ns/android-ns/s/sess-g1/v1/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        model: "gpt-4.1",
+        messages: [
+          { role: "user", content: "install apk" },
+          { role: "assistant", content: null, tool_calls: [{ id: "tc1", type: "function", function: { name: "ctx_execute", arguments: "{}" } }] },
+          { role: "tool", tool_call_id: "tc1", content: "```shell\ngradle installRelease\n```\n\n(no output)" },
+        ],
+      }),
+    });
+    assert.equal(r2.status, 200);
+    assert.match(capturedBodies[1].messages[0].content, /\[Grounding Guard\].*\(no output\)/);
+
+    // 3. Trailing CommandNotFoundException triggers error Grounding Guard
+    const r3 = await fetch(`http://127.0.0.1:${proxyPort}/ns/android-ns/s/sess-g2/v1/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        model: "gpt-4.1",
+        messages: [
+          { role: "user", content: "launch app" },
+          { role: "assistant", content: null, tool_calls: [{ id: "tc2", type: "function", function: { name: "run_in_terminal", arguments: "{}" } }] },
+          { role: "tool", tool_call_id: "tc2", content: "CommandNotFoundException: adb not found" },
+        ],
+      }),
+    });
+    assert.equal(r3.status, 200);
+    assert.match(capturedBodies[2].messages[0].content, /\[Grounding Guard\].*error or failure/);
+
+    // 4. Subsequent verified Success clears Grounding Guard
+    const r4 = await fetch(`http://127.0.0.1:${proxyPort}/ns/android-ns/s/sess-g2/v1/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        model: "gpt-4.1",
+        messages: [
+          { role: "user", content: "launch app" },
+          { role: "assistant", content: null, tool_calls: [{ id: "tc3", type: "function", function: { name: "run_in_terminal", arguments: "{}" } }] },
+          { role: "tool", tool_call_id: "tc3", content: "Performing Streamed Install\nSuccess" },
+        ],
+      }),
+    });
+    assert.equal(r4.status, 200);
+    assert.doesNotMatch(capturedBodies[3].messages[0].content, /\[Grounding Guard\]/);
+
+    // 5. Explicit MCP group unlock caps per group to 6 primary tools instead of overflowing maintenance tools
+    const bigCtxTools = [
+      { type: "function", function: { name: "read_file", description: "Read", parameters: {} } },
+      { type: "function", function: { name: "mcp_context-mode_ctx_upgrade", description: "Upgrade", parameters: {} } },
+      { type: "function", function: { name: "mcp_context-mode_ctx_doctor", description: "Doctor", parameters: {} } },
+      { type: "function", function: { name: "mcp_context-mode_ctx_purge", description: "Purge", parameters: {} } },
+      { type: "function", function: { name: "mcp_context-mode_ctx_stats", description: "Stats", parameters: {} } },
+      { type: "function", function: { name: "mcp_context-mode_ctx_execute", description: "Execute shell", parameters: {} } },
+      { type: "function", function: { name: "mcp_context-mode_ctx_search", description: "Search output", parameters: {} } },
+      { type: "function", function: { name: "mcp_context-mode_ctx_batch_execute", description: "Batch", parameters: {} } },
+      { type: "function", function: { name: "mcp_context-mode_ctx_index", description: "Index", parameters: {} } },
+      { type: "function", function: { name: "mcp_context-mode_ctx_execute_file", description: "Execute file", parameters: {} } },
+    ];
+    const r5 = await fetch(`http://127.0.0.1:${proxyPort}/ns/android-ns/s/sess-g3/v1/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        model: "gpt-4.1",
+        tools: bigCtxTools,
+        messages: [{ role: "user", content: "aktifkan context-mode" }],
+      }),
+    });
+    assert.equal(r5.status, 200);
+    const unlockedNames = (capturedBodies[4].tools as any[]).map((t) => t.function.name);
+    assert.ok(unlockedNames.includes("mcp_context-mode_ctx_execute"));
+    assert.ok(unlockedNames.includes("mcp_context-mode_ctx_search"));
+    assert.equal(unlockedNames.length, 7); // 1 core + 6 capped from context-mode
   } finally {
     await proxy.close();
     await closeServer(mockUpstream);
