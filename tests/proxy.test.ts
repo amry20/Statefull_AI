@@ -2481,3 +2481,175 @@ test("passthrough injects relevant memories and Grounding Guard warns on empty o
     repo.close();
   }
 });
+
+test("Loop Guard and Turn Executed Tools detect evicted repeats across compaction", async () => {
+  const capturedBodies: any[] = [];
+  const mockUpstream = http.createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const c of req) chunks.push(c as Buffer);
+    capturedBodies.push(JSON.parse(Buffer.concat(chunks).toString("utf8")));
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(
+      JSON.stringify({
+        id: "resp-evict-loop",
+        choices: [{ message: { role: "assistant", content: "OK" } }],
+      }),
+    );
+  });
+
+  const upstreamPort = await startServer(mockUpstream);
+  const repo = new MemoryRepository(":memory:");
+  const proxy = createStatefulProxyServer(repo, {
+    upstream: `http://127.0.0.1:${upstreamPort}/v1`,
+    recentMessages: 4,
+    recentTokenBudget: 350,
+    passThroughTokenBudget: 200,
+    contextTokenBudget: 1200,
+  });
+  const proxyPort = await startServer(proxy.server);
+
+  try {
+    const codeChunk = "val unused = 1\n".repeat(45);
+    const identicalReadArgs = JSON.stringify({
+      filePath: "D:\\App\\MainActivity.kt",
+      startLine: 1,
+      endLine: 100,
+    });
+    const chatVmArgs = JSON.stringify({
+      filePath: "D:\\App\\ChatViewModel.kt",
+      startLine: 1,
+      endLine: 120,
+    });
+
+    // Subcase A: 2 evicted calls + 1 recent call = 3 identical calls across cutIdx
+    const messagesExact = [
+      { role: "user", content: "Tambahkan icon Orbis AI ke header aplikasi" },
+      { role: "assistant", content: null, tool_calls: [{ id: "e1", type: "function", function: { name: "read_file", arguments: identicalReadArgs } }] },
+      { role: "tool", tool_call_id: "e1", content: codeChunk },
+      { role: "assistant", content: null, tool_calls: [{ id: "e2", type: "function", function: { name: "read_file", arguments: chatVmArgs } }] },
+      { role: "tool", tool_call_id: "e2", content: codeChunk },
+      { role: "assistant", content: null, tool_calls: [{ id: "e3", type: "function", function: { name: "read_file", arguments: identicalReadArgs } }] },
+      { role: "tool", tool_call_id: "e3", content: codeChunk },
+      { role: "assistant", content: null, tool_calls: [{ id: "e4", type: "function", function: { name: "read_file", arguments: identicalReadArgs } }] },
+      { role: "tool", tool_call_id: "e4", content: codeChunk },
+    ];
+
+    const resA = await fetch(`http://127.0.0.1:${proxyPort}/ns/evict-loop/s/sess-a/v1/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: "gpt-4.1", messages: messagesExact }),
+    });
+    assert.equal(resA.status, 200);
+    assert.equal(resA.headers.get("x-stateful-mode"), "compacted");
+    const sysA = capturedBodies[0].messages[0].content as string;
+    assert.match(sysA, /\[Turn Executed Tools\].*read_file\(ChatViewModel\.kt:1-120\)/);
+    assert.match(sysA, /\[Loop Guard\].*read_file.*3 times/);
+
+    // Subcase B: 5 reads of same file with shifting line ranges across cutIdx
+    const rangeCalls = [
+      [1, 100],
+      [80, 180],
+      [160, 260],
+      [240, 340],
+      [320, 420],
+    ];
+    const messagesShifting: any[] = [
+      { role: "user", content: "Audit MainActivity.kt" },
+    ];
+    rangeCalls.forEach(([s, e], i) => {
+      const id = `r${i + 1}`;
+      messagesShifting.push({
+        role: "assistant",
+        content: null,
+        tool_calls: [
+          {
+            id,
+            type: "function",
+            function: {
+              name: "read_file",
+              arguments: JSON.stringify({ filePath: "D:\\App\\MainActivity.kt", startLine: s, endLine: e }),
+            },
+          },
+        ],
+      });
+      messagesShifting.push({ role: "tool", tool_call_id: id, content: codeChunk });
+    });
+
+    const resB = await fetch(`http://127.0.0.1:${proxyPort}/ns/evict-loop/s/sess-b/v1/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: "gpt-4.1", messages: messagesShifting }),
+    });
+    assert.equal(resB.status, 200);
+    const sysB = capturedBodies[1].messages[0].content as string;
+    assert.match(sysB, /\[Loop Guard\].*read_file.*MainActivity\.kt.*5 times/);
+  } finally {
+    await proxy.close();
+    await closeServer(mockUpstream);
+    repo.close();
+  }
+});
+
+test("Upstream pre-header socket drop retries once transparently and exposes cause on persistent 502", async () => {
+  let hits = 0;
+  let forceReset = false;
+  const mockUpstream = http.createServer(async (req, res) => {
+    hits += 1;
+    for await (const _ of req) {
+      // drain
+    }
+    if (forceReset || hits === 1) {
+      req.socket.destroy();
+      return;
+    }
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(
+      JSON.stringify({
+        id: "resp-retry-ok",
+        choices: [{ message: { role: "assistant", content: "Recovered cleanly" } }],
+      }),
+    );
+  });
+
+  const upstreamPort = await startServer(mockUpstream);
+  const repo = new MemoryRepository(":memory:");
+  const proxy = createStatefulProxyServer(repo, {
+    upstream: `http://127.0.0.1:${upstreamPort}/v1`,
+    dynamicTools: false,
+  });
+  const proxyPort = await startServer(proxy.server);
+
+  try {
+    // 1. First attempt drops socket before headers -> auto-retried once and returns 200 OK
+    const r1 = await fetch(`http://127.0.0.1:${proxyPort}/ns/retry-ns/s/sess-r1/v1/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        model: "gpt-4.1",
+        messages: [{ role: "user", content: "Halo" }],
+      }),
+    });
+    assert.equal(r1.status, 200);
+    const data1 = (await r1.json()) as any;
+    assert.equal(data1.choices[0].message.content, "Recovered cleanly");
+    assert.equal(hits, 2);
+
+    // 2. Persistent upstream failure -> returns 502 with root cause instead of opaque "fetch failed"
+    forceReset = true;
+    const r2 = await fetch(`http://127.0.0.1:${proxyPort}/ns/retry-ns/s/sess-r2/v1/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        model: "gpt-4.1",
+        messages: [{ role: "user", content: "Halo lagi" }],
+      }),
+    });
+    assert.equal(r2.status, 502);
+    const data2 = (await r2.json()) as any;
+    assert.match(data2.error.message, /Stateful Context Proxy error: fetch failed \(/);
+  } finally {
+    await proxy.close();
+    await closeServer(mockUpstream);
+    repo.close();
+  }
+});

@@ -84,12 +84,12 @@ interface ParsedRoute {
   search: string;
 }
 
-const DEFAULT_RECENT_MESSAGES = 8;
-const DEFAULT_RECENT_TOKEN_BUDGET = 4200;
+const DEFAULT_RECENT_MESSAGES = 16;
+const DEFAULT_RECENT_TOKEN_BUDGET = 12000;
 const DEFAULT_PASSTHROUGH_TOKEN_BUDGET = 4800;
 const DEFAULT_CONTEXT_TOKEN_BUDGET = 1800;
 const DEFAULT_MAX_SUMMARY_CHARS = 2800;
-const DEFAULT_MAX_OLD_TOOL_CHARS = 4500;
+const DEFAULT_MAX_OLD_TOOL_CHARS = 2400;
 const DEFAULT_PROMPT_REWRITE_TIMEOUT_MS = 4000;
 const DEFAULT_TIMEOUT_MS = 180_000;
 const DEFAULT_MAX_TOOLS = 32;
@@ -656,29 +656,144 @@ function appendActiveRequestToContext(
   return contextText.trim() ? `${contextText}\n\n${activeBlock}` : activeBlock;
 }
 
-function sliceActiveTurnMessages(messages: any[], format: ToolFormat): any[] {
-  let turnStartIdx = -1;
+function findActiveTurnStartIndex(messages: any[], format: ToolFormat): number {
   for (let i = messages.length - 1; i >= 0; i -= 1) {
     const msg = messages[i];
     if (!msg || typeof msg !== "object") continue;
     if (String(msg.role) !== "user") continue;
     if (format === "anthropic" && hasAnthropicBlockType(msg, "tool_result")) continue;
-    turnStartIdx = i;
-    break;
+    return i;
   }
+  return -1;
+}
+
+function sliceActiveTurnMessages(messages: any[], format: ToolFormat): any[] {
+  const turnStartIdx = findActiveTurnStartIndex(messages, format);
   return turnStartIdx >= 0 ? messages.slice(turnStartIdx + 1) : messages;
 }
 
+function forEachToolCallInMessages(
+  messages: any[],
+  format: ToolFormat,
+  visitor: (name: string, rawArgs: unknown) => void,
+): void {
+  const emit = (rawName: unknown, rawArgs: unknown): void => {
+    if (typeof rawName !== "string" || !rawName.trim()) return;
+    visitor(rawName.trim(), rawArgs);
+  };
+
+  for (const msg of messages) {
+    if (!msg || typeof msg !== "object") continue;
+    if (format === "openai-chat" && Array.isArray(msg.tool_calls)) {
+      for (const tc of msg.tool_calls) {
+        emit(tc?.function?.name ?? tc?.name, tc?.function?.arguments ?? tc?.arguments ?? "");
+      }
+    } else if (format === "anthropic" && Array.isArray(msg.content)) {
+      for (const block of msg.content) {
+        if (block?.type === "tool_use") {
+          emit(block.name, block.input ?? {});
+        }
+      }
+    } else if (format === "openai-responses" && msg.type === "function_call") {
+      emit(msg.name, msg.arguments ?? {});
+    }
+  }
+}
+
+function parseToolArgsObject(rawArgs: unknown): Record<string, any> | null {
+  if (rawArgs && typeof rawArgs === "object" && !Array.isArray(rawArgs)) {
+    return rawArgs as Record<string, any>;
+  }
+  if (typeof rawArgs === "string") {
+    const trimmed = rawArgs.trim();
+    if (trimmed.startsWith("{")) {
+      try {
+        const parsed = JSON.parse(trimmed);
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          return parsed as Record<string, any>;
+        }
+      } catch {
+        return null;
+      }
+    }
+  }
+  return null;
+}
+
+function extractToolTargetBasename(argsObj: Record<string, any> | null): string | null {
+  if (!argsObj) return null;
+  const rawPath =
+    argsObj.filePath ?? argsObj.path ?? argsObj.file_path ?? argsObj.target_file;
+  if (typeof rawPath !== "string" || !rawPath.trim()) return null;
+  const parts = rawPath.trim().split(/[\\/]+/).filter(Boolean);
+  return parts[parts.length - 1] ?? rawPath.trim();
+}
+
+function summarizeToolCallLabel(name: string, rawArgs: unknown): string {
+  const argsObj = parseToolArgsObject(rawArgs);
+  const target = extractToolTargetBasename(argsObj);
+  if (target) {
+    const startLine = argsObj?.startLine ?? argsObj?.start_line;
+    const endLine = argsObj?.endLine ?? argsObj?.end_line;
+    const range =
+      startLine !== undefined || endLine !== undefined
+        ? `:${startLine ?? "?"}-${endLine ?? "?"}`
+        : "";
+    return `${name}(${target}${range})`;
+  }
+  if (argsObj && typeof argsObj.command === "string" && argsObj.command.trim()) {
+    return `${name}(${truncateChars(argsObj.command.replace(/\s+/g, " "), 55)})`;
+  }
+  if (argsObj && typeof argsObj.query === "string" && argsObj.query.trim()) {
+    return `${name}(${truncateChars(argsObj.query.replace(/\s+/g, " "), 45)})`;
+  }
+  const normArgs =
+    typeof rawArgs === "string"
+      ? rawArgs.replace(/\s+/g, " ").trim()
+      : JSON.stringify(rawArgs ?? {});
+  return `${name}(${truncateChars(normArgs || "{}", 50)})`;
+}
+
+function buildEvictedTurnToolsNotice(
+  messages: any[],
+  cutIdx: number,
+  format: ToolFormat,
+): string {
+  if (cutIdx <= 0) return "";
+  const turnStartIdx = findActiveTurnStartIndex(messages, format);
+  const sliceStart = turnStartIdx >= 0 ? turnStartIdx + 1 : 0;
+  if (cutIdx <= sliceStart) return "";
+
+  const evictedTurnMsgs = messages.slice(sliceStart, cutIdx);
+  const counts = new Map<string, number>();
+  const order: string[] = [];
+
+  forEachToolCallInMessages(evictedTurnMsgs, format, (name, rawArgs) => {
+    const label = summarizeToolCallLabel(name, rawArgs);
+    const prev = counts.get(label) ?? 0;
+    if (prev === 0) order.push(label);
+    counts.set(label, prev + 1);
+  });
+
+  if (order.length === 0) return "";
+
+  const recentEntries = order.slice(-14).map((label) => {
+    const c = counts.get(label) ?? 1;
+    return c > 1 ? `${label} x${c}` : label;
+  });
+  return `[Turn Executed Tools] Already run earlier in this active turn (before recent window): ${truncateChars(recentEntries.join(", "), 750)}. Do NOT repeat identical reads unless a file was modified.`;
+}
+
 function detectToolLoopWarning(messages: any[], format: ToolFormat): string {
-  // Scope to current active user turn so normal multi-turn tool chains don't accumulate.
+  // Scope to current active user turn so normal multi-turn tool chains don't accumulate,
+  // while still seeing calls evicted from the compressed recent slice.
   const activeSlice = sliceActiveTurnMessages(messages, format);
 
   const nameCounts = new Map<string, number>();
   const exactCounts = new Map<string, { name: string; count: number }>();
+  const targetCounts = new Map<string, { name: string; target: string; count: number }>();
 
-  const recordCall = (rawName: unknown, rawArgs: unknown): void => {
-    if (typeof rawName !== "string" || !rawName.trim()) return;
-    const name = rawName.trim();
+  forEachToolCallInMessages(activeSlice, format, (name, rawArgs) => {
     nameCounts.set(name, (nameCounts.get(name) ?? 0) + 1);
     const normArgs =
       typeof rawArgs === "string"
@@ -691,26 +806,18 @@ function detectToolLoopWarning(messages: any[], format: ToolFormat): string {
     } else {
       exactCounts.set(key, { name, count: 1 });
     }
-  };
 
-  for (const msg of activeSlice) {
-    if (!msg || typeof msg !== "object") continue;
-    if (format === "openai-chat" && Array.isArray(msg.tool_calls)) {
-      for (const tc of msg.tool_calls) {
-        recordCall(tc?.function?.name ?? tc?.name, tc?.function?.arguments ?? tc?.arguments ?? "");
-      }
-    } else if (format === "anthropic" && Array.isArray(msg.content)) {
-      for (const block of msg.content) {
-        if (block?.type === "tool_use") {
-          recordCall(block.name, block.input ?? {});
-        }
-      }
-    } else if (format === "openai-responses") {
-      if (msg.type === "function_call") {
-        recordCall(msg.name, msg.arguments ?? {});
+    const target = extractToolTargetBasename(parseToolArgsObject(rawArgs));
+    if (target) {
+      const targetKey = `${name}\0${target}`;
+      const prevTarget = targetCounts.get(targetKey);
+      if (prevTarget) {
+        prevTarget.count += 1;
+      } else {
+        targetCounts.set(targetKey, { name, target, count: 1 });
       }
     }
-  }
+  });
 
   let topExactName = "";
   let topExactCount = 0;
@@ -724,6 +831,17 @@ function detectToolLoopWarning(messages: any[], format: ToolFormat): string {
     return `[Loop Guard] You called "${topExactName}" with identical arguments ${topExactCount} times in this turn. Stop repeating the exact same call, check previous outputs, and move forward or answer the user directly.`;
   }
 
+  let topTarget: { name: string; target: string; count: number } | null = null;
+  for (const entry of targetCounts.values()) {
+    if (!topTarget || entry.count > topTarget.count) {
+      topTarget = entry;
+    }
+  }
+  if (topTarget && topTarget.count >= 5) {
+    const totalForTool = nameCounts.get(topTarget.name) ?? topTarget.count;
+    return `[Loop Guard] You already called "${topTarget.name}" on "${topTarget.target}" ${topTarget.count} times (${totalForTool}x ${topTarget.name} total in this turn). Stop re-reading the same file — apply your edits now or answer the user directly.`;
+  }
+
   let topTool = "";
   let topCount = 0;
   for (const [name, count] of nameCounts.entries()) {
@@ -733,7 +851,15 @@ function detectToolLoopWarning(messages: any[], format: ToolFormat): string {
     }
   }
   if (topCount < 8) return "";
-  return `[Loop Guard] You called "${topTool}" ${topCount} times in this turn. Batch remaining commands or synthesize what you already observed before running more probes.`;
+
+  const repeatedTargets = Array.from(targetCounts.values())
+    .filter((t) => t.name === topTool && t.count >= 2)
+    .sort((a, b) => b.count - a.count)
+    .slice(0, 4)
+    .map((t) => `${t.target} (${t.count}x)`);
+  const targetNote =
+    repeatedTargets.length > 0 ? ` [repeated targets: ${repeatedTargets.join(", ")}]` : "";
+  return `[Loop Guard] You called "${topTool}" ${topCount} times in this turn${targetNote}. Batch remaining commands or synthesize what you already observed before running more probes.`;
 }
 
 const TOOL_ERROR_RE =
@@ -801,6 +927,7 @@ function buildPassthroughExtraContext(options: {
   hiddenGroupsNotice: string;
   contextTokenBudget: number;
 }): string {
+  const loop = detectToolLoopWarning(options.recentSlice, options.format);
   const grounding = detectGroundingWarning(options.recentSlice, options.format);
   let memText = "";
   if (options.normalized.length > 0) {
@@ -820,7 +947,7 @@ function buildPassthroughExtraContext(options: {
       }
     }
   }
-  return joinContextSections(memText, options.hiddenGroupsNotice, grounding);
+  return joinContextSections(memText, options.hiddenGroupsNotice, loop, grounding);
 }
 
 function joinContextSections(...sections: string[]): string {
@@ -842,6 +969,7 @@ function buildForwardHeaders(
     "keep-alive",
     "proxy-connection",
     "upgrade",
+    "expect",
     "x-stateful-namespace",
     "x-stateful-session",
     "x-stateful-upstream",
@@ -1851,6 +1979,30 @@ async function forwardAndPipeResponse(
   }
 }
 
+function formatUpstreamErrorDetail(err: unknown): string {
+  if (!(err instanceof Error)) return String(err || "unknown error");
+  const cause = (err as any)?.cause;
+  if (!cause) return err.message;
+  if (cause instanceof Error) {
+    const code = (cause as any)?.code ? `${(cause as any).code}: ` : "";
+    return `${err.message} (${code}${cause.message})`;
+  }
+  if (typeof cause === "object") {
+    const code = (cause as any)?.code ? `${(cause as any).code}: ` : "";
+    const msg = (cause as any)?.message ?? JSON.stringify(cause);
+    return `${err.message} (${code}${msg})`;
+  }
+  return `${err.message} (${String(cause)})`;
+}
+
+function isRetryablePreHeaderError(err: unknown, aborted: boolean): boolean {
+  if (aborted || !(err instanceof Error) || err.name === "AbortError") return false;
+  const text = formatUpstreamErrorDetail(err);
+  return /fetch failed|ECONNRESET|EPIPE|UND_ERR_SOCKET|UND_ERR_CONNECT_TIMEOUT|other side closed|socket hang up/i.test(
+    text,
+  );
+}
+
 function buildToolContextText(normalized: NormalizedMessage[]): string {
   const parts: string[] = [];
   for (let i = normalized.length - 1; i >= 0 && parts.length < 2; i -= 1) {
@@ -2760,11 +2912,17 @@ export function createStatefulProxyServer(
                   timeoutMs: promptRewriteTimeoutMs,
                   diagHeaders,
                 });
-                const loopWarning = detectToolLoopWarning(recentSlice, "openai-chat");
+                const evictedToolsNotice = buildEvictedTurnToolsNotice(
+                  nonSystemMsgs,
+                  cutIdx,
+                  "openai-chat",
+                );
+                const loopWarning = detectToolLoopWarning(nonSystemMsgs, "openai-chat");
                 const groundingWarning = detectGroundingWarning(recentSlice, "openai-chat");
                 const finalContextText = joinContextSections(
                   contextText,
                   toolRes.hiddenGroupsNotice,
+                  evictedToolsNotice,
                   loopWarning,
                   groundingWarning,
                 );
@@ -3096,11 +3254,17 @@ export function createStatefulProxyServer(
                   timeoutMs: promptRewriteTimeoutMs,
                   diagHeaders,
                 });
-                const loopWarning = detectToolLoopWarning(recentSlice, "anthropic");
+                const evictedToolsNotice = buildEvictedTurnToolsNotice(
+                  nonSystemMsgs,
+                  cutIdx,
+                  "anthropic",
+                );
+                const loopWarning = detectToolLoopWarning(nonSystemMsgs, "anthropic");
                 const groundingWarning = detectGroundingWarning(recentSlice, "anthropic");
                 const finalContextText = joinContextSections(
                   contextText,
                   toolRes.hiddenGroupsNotice,
+                  evictedToolsNotice,
                   loopWarning,
                   groundingWarning,
                 );
@@ -3281,11 +3445,17 @@ export function createStatefulProxyServer(
                   timeoutMs: promptRewriteTimeoutMs,
                   diagHeaders,
                 });
-                const loopWarning = detectToolLoopWarning(recentSlice, "openai-responses");
+                const evictedToolsNotice = buildEvictedTurnToolsNotice(
+                  msgItems,
+                  cutIdx,
+                  "openai-responses",
+                );
+                const loopWarning = detectToolLoopWarning(msgItems, "openai-responses");
                 const groundingWarning = detectGroundingWarning(recentSlice, "openai-responses");
                 const finalContextText = joinContextSections(
                   contextText,
                   toolRes.hiddenGroupsNotice,
+                  evictedToolsNotice,
                   loopWarning,
                   groundingWarning,
                 );
@@ -3416,32 +3586,51 @@ export function createStatefulProxyServer(
       }
 
       const controller = new AbortController();
+      let clientAborted = false;
       const timer = setTimeout(() => controller.abort(), timeoutMs);
-      req.on("close", () => {
-        if (!res.writableEnded) controller.abort();
+      res.on("close", () => {
+        if (!res.writableEnded) {
+          clientAborted = true;
+          controller.abort();
+        }
       });
 
-      try {
-        const upstreamRes = await fetch(targetUrl, {
+      const startedAt = Date.now();
+      const fetchUpstream = (): Promise<Response> =>
+        fetch(targetUrl, {
           method,
           headers: forwardHeaders,
           body: outboundBody ? new Uint8Array(outboundBody) : undefined,
           signal: controller.signal,
         });
+
+      try {
+        let upstreamRes: Response;
+        try {
+          upstreamRes = await fetchUpstream();
+        } catch (firstErr) {
+          if (!isRetryablePreHeaderError(firstErr, clientAborted || controller.signal.aborted)) {
+            throw firstErr;
+          }
+          console.warn(
+            `[stateful-proxy] upstream retry ${method} ${targetUrl} after ${Date.now() - startedAt}ms: ${formatUpstreamErrorDetail(firstErr)}`,
+          );
+          await new Promise((r) => setTimeout(r, 150));
+          upstreamRes = await fetchUpstream();
+        }
         await forwardAndPipeResponse(upstreamRes, res, diagHeaders);
       } finally {
         clearTimeout(timer);
       }
     } catch (error) {
+      const detail = formatUpstreamErrorDetail(error);
+      console.error(`[stateful-proxy] 502 ${req.method ?? "GET"} ${req.url ?? "/"}: ${detail}`);
       if (!res.headersSent) {
         res.writeHead(502, { "content-type": "application/json" });
         res.end(
           JSON.stringify({
             error: {
-              message:
-                error instanceof Error
-                  ? `Stateful Context Proxy error: ${error.message}`
-                  : "Stateful Context Proxy error",
+              message: `Stateful Context Proxy error: ${detail}`,
               type: "proxy_error",
             },
           }),

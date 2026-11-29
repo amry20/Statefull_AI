@@ -40,12 +40,12 @@ const proxy = createStatefulProxyServer(repository, {
   upstream,
   upstreamApiKey: process.env.STATEFUL_PROXY_UPSTREAM_KEY,
   defaultNamespace: process.env.STATEFUL_PROXY_NAMESPACE ?? "default",
-  recentMessages: parseIntEnv("STATEFUL_PROXY_RECENT_MESSAGES", 8),
-  recentTokenBudget: parseIntEnv("STATEFUL_PROXY_RECENT_TOKENS", 4200),
+  recentMessages: parseIntEnv("STATEFUL_PROXY_RECENT_MESSAGES", 16),
+  recentTokenBudget: parseIntEnv("STATEFUL_PROXY_RECENT_TOKENS", 12000),
   passThroughTokenBudget: parseIntEnv("STATEFUL_PROXY_PASSTHROUGH_TOKENS", 4800),
   contextTokenBudget: parseIntEnv("STATEFUL_PROXY_CONTEXT_TOKENS", 1800),
   maxSummaryChars: parseIntEnv("STATEFUL_PROXY_MAX_SUMMARY_CHARS", 2800),
-  maxOldToolChars: parseIntEnv("STATEFUL_PROXY_MAX_OLD_TOOL_CHARS", 4500),
+  maxOldToolChars: parseIntEnv("STATEFUL_PROXY_MAX_OLD_TOOL_CHARS", 2400),
   summaryModel: process.env.STATEFUL_PROXY_SUMMARY_MODEL || undefined,
   autoExtractMemories:
     process.env.STATEFUL_PROXY_AUTO_EXTRACT_MEMORIES !== "false" &&
